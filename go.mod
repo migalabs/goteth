@@ -6,7 +6,7 @@ require (
 	github.com/ClickHouse/ch-go v0.65.1
 	github.com/ClickHouse/clickhouse-go/v2 v2.32.1
 	github.com/OffchainLabs/go-bitfield v0.0.0-20251031151322-f427d04d8506
-	github.com/attestantio/go-eth2-client v0.30.0
+	github.com/attestantio/go-eth2-client v0.30.4
 	github.com/attestantio/go-relay-client v0.2.7
 	github.com/golang-migrate/migrate/v4 v4.18.2
 	github.com/golang/snappy v0.0.5-0.20220116011046-fa5810519dcb
@@ -25,7 +25,6 @@ require (
 	github.com/attestantio/go-builder-client v0.8.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bits-and-blooms/bitset v1.20.0 // indirect
-	github.com/casbin/govaluate v1.10.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/consensys/bavard v0.1.29 // indirect
 	github.com/consensys/gnark-crypto v0.16.0 // indirect
@@ -55,8 +54,8 @@ require (
 	github.com/pascaldekloe/name v1.0.1 // indirect
 	github.com/paulmach/orb v0.11.1 // indirect
 	github.com/pierrec/lz4/v4 v4.1.22 // indirect
-	github.com/pk910/dynamic-ssz v1.3.2 // indirect
-	github.com/pk910/hashtree-bindings v0.2.2 // indirect
+	github.com/pk910/dynamic-ssz v1.4.0 // indirect
+	github.com/pk910/hashtree-bindings v0.2.6 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
 	github.com/prometheus/client_model v0.6.1 // indirect
 	github.com/prometheus/common v0.62.0 // indirect
@@ -106,8 +105,8 @@ require (
 
 replace github.com/attestantio/go-relay-client => ./go-relay-client
 
-// The migalabs fork is upstream plus one commit, which accepts the
+// The migalabs fork is upstream v0.30.4 plus one commit, which accepts the
 // data_column_sidecar events that no longer carry kzg_commitments
 // (beacon-APIs #583, sent by Lighthouse since v8.3.0). Upstream still rejects
 // them as of v0.30.4: drop this once attestantio/go-eth2-client#353 is released.
-replace github.com/attestantio/go-eth2-client => github.com/migalabs/go-eth2-client v0.30.1-0.20261006121134-cd2b0dccbb35
+replace github.com/attestantio/go-eth2-client => github.com/migalabs/go-eth2-client v0.30.5-0.20261216145329-9c82a4fc6e05
