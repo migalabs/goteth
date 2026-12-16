@@ -485,17 +485,6 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 		i -= 1
 	}
 
-	// Each state was re-downloaded at its epoch's last slot, before the walk
-	// reached the lower slots, so it still points at their pre-reorg blocks.
-	// Point it at the blocks the walk downloaded, as AdvanceFinalized does,
-	// before anything is derived from it.
-	for _, epoch := range replaced {
-		if err := s.downloadCache.RefreshStateBlocks(s.ctx, uint64(epoch)); err != nil {
-			log.Errorf("failed to refresh state blocks for epoch %d: %s", epoch, err)
-			return
-		}
-	}
-
 	s.rewriteStateMetrics(replaced)
 }
 
@@ -530,6 +519,19 @@ func (s *ChainAnalyzer) rewriteStateMetrics(epochs []phase0.Epoch) {
 	// that last case from turning into a hole.
 	ensureThenDelete := func(epoch phase0.Epoch) error {
 		s.ensureDependencyStates(uint64(epoch))
+		// Each replaced state was re-downloaded at its epoch's last slot,
+		// before the walk reached the lower slots, so it still points at their
+		// pre-reorg blocks. Point it at the blocks the walk downloaded, as
+		// AdvanceFinalized does, before anything is derived from it. After
+		// ensureDependencyStates, so the state and its blocks are in the cache
+		// and the waits inside return at once rather than block on an evicted
+		// epoch while handleReorgMu is held.
+		if !s.downloadCache.StateHistory.Available(uint64(epoch)) {
+			return fmt.Errorf("state %d is not in the cache, its blocks were not refreshed", epoch)
+		}
+		if err := s.downloadCache.RefreshStateBlocks(s.ctx, uint64(epoch)); err != nil {
+			return fmt.Errorf("refreshing the blocks of state %d: %w", epoch, err)
+		}
 		return s.dbClient.DeleteStateMetrics(epoch)
 	}
 	rewriteInOrder(epochs, ensureThenDelete, s.ProcessStateTransitionMetrics)
