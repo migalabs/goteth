@@ -224,3 +224,47 @@ func TestReconcileSettlesOnlyCanonicalBlocks(t *testing.T) {
 		})
 	}
 }
+
+// The withdrawals a dropped payload left owed are carried by the next revealed
+// payload. The search stops at the first slot that carried them and never
+// looks past two epochs.
+func TestFindCarrierStopsAtTheFirstCarrierWithinTwoEpochs(t *testing.T) {
+	var visited []phase0.Slot
+	findCarrier(100, func(slot phase0.Slot) bool {
+		visited = append(visited, slot)
+		return slot == 103
+	})
+	if len(visited) != 3 || visited[0] != 101 || visited[2] != 103 {
+		t.Errorf("visited %v, want [101 102 103]", visited)
+	}
+
+	visited = nil
+	findCarrier(100, func(slot phase0.Slot) bool {
+		visited = append(visited, slot)
+		return false
+	})
+	if n := len(visited); n != 2*spec.SlotsPerEpoch || visited[n-1] != 100+2*spec.SlotsPerEpoch {
+		t.Errorf("visited %d slots up to %d, want %d up to %d", n, visited[n-1], 2*spec.SlotsPerEpoch, 100+2*spec.SlotsPerEpoch)
+	}
+}
+
+func TestCarriesRevealedPayload(t *testing.T) {
+	withheld := revealedGloasBlock()
+	withheld.DropExecutionPayload()
+	for name, tc := range map[string]struct {
+		block *spec.AgnosticBlock
+		want  bool
+	}{
+		"revealed Gloas payload": {revealedGloasBlock(), true},
+		"withheld or dropped":    {withheld, false},
+		"missed slot":            {&spec.AgnosticBlock{Slot: 101}, false},
+		"pre-Gloas block":        {&spec.AgnosticBlock{Slot: 101, Proposed: true}, false},
+		"not cached":             {nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := carriesRevealedPayload(tc.block); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

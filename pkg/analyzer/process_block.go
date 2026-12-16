@@ -370,14 +370,73 @@ func (s *ChainAnalyzer) deletePayloadRows(old, current *spec.AgnosticBlock) {
 	if err := s.dbClient.DeleteBlockMetrics(old.Slot); err != nil {
 		log.Errorf("slot %d: could not delete the rows of the replaced block: %s", old.Slot, err)
 	}
-	if !s.metrics.Transactions {
-		return // deposit logs are only read with the transactions metric
+	number, hash, dropped := droppedPayloadELBlock(old, current)
+	if !dropped {
+		return
 	}
-	if number, hash, ok := droppedPayloadELBlock(old, current); ok {
+	if s.metrics.Transactions { // deposit logs are only read with the transactions metric
 		if err := s.dbClient.DeleteETH1Deposits(number, hash); err != nil {
 			log.Errorf("slot %d: could not delete the deposit logs of the replaced payload: %s", old.Slot, err)
 		}
 	}
+	s.restoreCarriedRows(old.Slot)
+}
+
+// restoreCarriedRows writes again the withdrawals and deposit logs of the
+// first revealed payload after a dropped one.
+//
+// A payload the chain did not apply leaves its withdrawals owed: the next
+// payload carries the same ones, with the same withdrawal indices, and on the
+// same EL block number. t_withdrawals is keyed by withdrawal index alone and
+// t_eth1_deposits by block number and deposit index, so the two copies can
+// collapse into one row, and which one survives depends on insertion order,
+// which historical mode does not fix. Deleting the dropped slot's rows can
+// then delete the carrying payload's only copy. Writing that payload's rows
+// after the delete puts them back; when they were not affected it rewrites
+// identical rows.
+//
+// The carrier is looked for among the cached blocks of the next two epochs. One
+// not downloaded yet writes its rows when it is processed, after the delete.
+func (s *ChainAnalyzer) restoreCarriedRows(dropped phase0.Slot) {
+	findCarrier(dropped, func(slot phase0.Slot) bool {
+		if !s.downloadCache.BlockHistory.Available(uint64(slot)) {
+			return false
+		}
+		block, err := s.downloadCache.BlockHistory.Wait(s.ctx, uint64(slot))
+		if err != nil {
+			return false
+		}
+		// Slots ascend from the caller's, so a caller holding its own slot's
+		// lock takes this one in a fixed order.
+		unlock := s.payloadLocks.lock(slot)
+		defer unlock()
+		if !carriesRevealedPayload(block) {
+			return false
+		}
+		s.processWithdrawals(block)
+		if s.metrics.Transactions {
+			// From the receipts already parsed for this block: no EL request.
+			_ = s.processETH1Deposits(block)
+		}
+		return true
+	})
+}
+
+// findCarrier calls carries on each slot of the two epochs after dropped, in
+// order, until one reports that it carried the dropped payload's withdrawals.
+func findCarrier(dropped phase0.Slot, carries func(phase0.Slot) bool) {
+	for slot := dropped + 1; slot <= dropped+2*spec.SlotsPerEpoch; slot++ {
+		if carries(slot) {
+			return
+		}
+	}
+}
+
+// carriesRevealedPayload reports whether block is a proposed Gloas block
+// whose payload was revealed, the only kind that can carry the withdrawals a
+// dropped payload left owed.
+func carriesRevealedPayload(block *spec.AgnosticBlock) bool {
+	return block != nil && block.Proposed && block.PayloadBid != nil && block.PayloadRevealed
 }
 
 // droppedPayloadELBlock returns the EL block number and hash of old's Gloas
