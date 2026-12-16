@@ -30,6 +30,7 @@ func (s *ChainAnalyzer) ProcessBlock(slot phase0.Slot) {
 	if err != nil {
 		log.Errorf("error persisting blocks: %s", err.Error())
 	}
+	s.processWinningBid(block)
 
 	s.processWithdrawals(block)
 
@@ -40,7 +41,35 @@ func (s *ChainAnalyzer) ProcessBlock(slot phase0.Slot) {
 	s.processerBook.FreePage(routineKey)
 }
 
+// processWinningBid stores the bid a Gloas block committed to as the winning
+// row of its slot in t_execution_payload_bids. Gossip may never have carried
+// it (a tie, or a bid handed straight to the proposer), and a self-build is
+// never gossiped at all, so the block is the only source that always has it.
+func (s *ChainAnalyzer) processWinningBid(block *spec.AgnosticBlock) {
+	if record, ok := winningBidRecord(block); ok {
+		if err := s.dbClient.PersistExecutionPayloadBids([]spec.ExecutionPayloadBidRecord{record}); err != nil {
+			log.Errorf("error persisting the winning bid of slot %d: %s", block.Slot, err)
+		}
+	}
+}
+
+// winningBidRecord is the block-sourced bid row of a block, if it has one:
+// only a proposed Gloas block commits to a bid.
+func winningBidRecord(block *spec.AgnosticBlock) (spec.ExecutionPayloadBidRecord, bool) {
+	if block == nil || !block.Proposed || block.PayloadBid == nil {
+		return spec.ExecutionPayloadBidRecord{}, false
+	}
+	return spec.ExecutionPayloadBidRecord{
+		Source: spec.BidSourceBlock,
+		Bid:    *block.PayloadBid,
+	}, true
+}
+
 func (s *ChainAnalyzer) ProcessETH1Data(block *spec.AgnosticBlock) {
+	// Gloas: a withheld payload means the EL has no block for this slot.
+	if block.PayloadBid != nil && !block.PayloadRevealed {
+		return
+	}
 	if s.metrics.Transactions {
 		receipts, err := s.cli.GetBlockReceipts(*block)
 		if err != nil {
@@ -234,4 +263,71 @@ func (s *ChainAnalyzer) processBlobSidecars(block *spec.AgnosticBlock) {
 		}
 		s.dbClient.PersistBlobSidecars(blobs)
 	}
+}
+
+// reconcileGloasPayloads aligns the payload of each Gloas block with what the
+// canonical chain did with it. At download time a block only knows whether its
+// envelope could be fetched, which is not the same thing: an envelope revealed
+// too late is not applied, a slow node can 404 on one that was, and fork choice
+// can flip a block between FULL and EMPTY without a chain_reorg event. The
+// state settles it: execution_payload_availability marks the payloads applied
+// by their canonical child.
+//
+// nextState records the status of every block before its own last one: the
+// last proposed block before nextState's first one (in currentState, or in
+// prevState when currentState's epoch had no block) and all but the last of
+// nextState. The last one is settled by the following epoch's pass.
+//
+// Rows already written from a dropped envelope (t_transactions, t_withdrawals)
+// are not deleted here.
+func (s *ChainAnalyzer) reconcileGloasPayloads(prevState, currentState, nextState *spec.AgnosticState) {
+	if nextState.Version < eth2_client_spec.DataVersionGloas || len(nextState.PayloadAvailability) == 0 {
+		return
+	}
+	for _, block := range settledGloasBlocks(prevState, currentState, nextState) {
+		applied := nextState.PayloadApplied(block.Slot)
+		if applied == block.PayloadRevealed {
+			continue
+		}
+		// ProcessBlock for this slot may still be reading the payload
+		// (ProcessETH1Data fills AgnosticTransactions): let it finish before
+		// the payload is replaced under it.
+		s.processerBook.WaitUntilInactive(slotBarrierKey(block.Slot))
+		switch {
+		case applied && !block.PayloadRevealed:
+			if err := s.cli.RecoverExecutionPayload(block); err != nil {
+				log.Errorf("slot %d: %s", block.Slot, err)
+				continue
+			}
+			log.Warnf("slot %d: payload applied by the chain but missed at download, recovered", block.Slot)
+			s.processWithdrawals(block)
+			s.ProcessETH1Data(block)
+		case !applied && block.PayloadRevealed:
+			log.Warnf("slot %d: payload envelope was revealed but not applied by the chain, dropping it", block.Slot)
+			block.DropExecutionPayload()
+		default:
+			continue
+		}
+		if err := s.dbClient.PersistBlocks([]spec.AgnosticBlock{*block}); err != nil {
+			log.Errorf("error re-persisting block %d: %s", block.Slot, err)
+		}
+	}
+}
+
+// settledGloasBlocks returns the proposed Gloas blocks whose payload status
+// nextState already records: the last proposed block before nextState's epoch
+// and every proposed block of nextState except its last.
+func settledGloasBlocks(prevState, currentState, nextState *spec.AgnosticState) []*spec.AgnosticBlock {
+	settled := make([]*spec.AgnosticBlock, 0, len(nextState.Blocks)+1)
+	last := spec.LastProposedBlock(currentState, prevState)
+	for _, block := range nextState.Blocks {
+		if !block.Proposed {
+			continue
+		}
+		if last != nil && last.PayloadBid != nil {
+			settled = append(settled, last)
+		}
+		last = block
+	}
+	return settled
 }

@@ -77,6 +77,7 @@ func (r *DBService) initMonitorMetrics() {
 	tablesArr := []string{
 		blobsTable,
 		dataColumnEventsTable,
+		executionPayloadBidsTable,
 		blockRewardsTable,
 		blocksTable,
 		epochsTable,

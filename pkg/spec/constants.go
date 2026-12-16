@@ -75,6 +75,10 @@ const (
 
 	MinPerEpochChurnLimitElectra               uint64 = 128_000_000_000 // Gwei(2**7 * 10**9)
 	MaxPerEpochActivationExitChurnLimitElectra uint64 = 256_000_000_000 // Gwei(2**8 * 10**9)
+	// Gloas (EIP-8061)
+	ChurnLimitQuotientGloas              uint64 = 1 << 15         // CHURN_LIMIT_QUOTIENT_GLOAS
+	ConsolidationChurnLimitQuotientGloas uint64 = 1 << 16         // CONSOLIDATION_CHURN_LIMIT_QUOTIENT
+	MaxPerEpochActivationChurnLimitGloas uint64 = 256_000_000_000 // Gwei(2**8 * 10**9)
 
 	MinActivationBalance uint64 = 32_000_000_000 // Gwei(2**5 * 10**9)
 

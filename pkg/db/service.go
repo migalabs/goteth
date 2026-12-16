@@ -146,6 +146,7 @@ type PersistableObject[
 		HeadEvent |
 		spec.AgnosticBlobSidecar |
 		spec.DataColumnSidecarEventWrapper |
+		spec.ExecutionPayloadBidRecord |
 		BlockReward |
 		spec.AgnosticSlashing |
 		spec.BLSToExecutionChange |

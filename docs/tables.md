@@ -31,6 +31,12 @@ Config: `engine = ReplacingMergeTree ORDER BY f_slot`
 | f_snappy_size_bytes          | float32      | block size in bytes when compressed with snappy        |
 | f_compression_time_ms        | float32      | milliseconds taken to compress the block               |
 | f_decompression_time_ms      | float32      | milliseconds taken to decompress the block             |
+| f_payload_revealed           | bool         | Gloas: the chain applied the block's execution payload (false: withheld, revealed too late or reorged to EMPTY). Pre-Gloas: equal to f_proposed |
+| f_bid_builder_index          | uint64       | Gloas: builder_index of the execution payload bid. 18446744073709551615 is BUILDER_INDEX_SELF_BUILD, also used pre-Gloas |
+| f_bid_value                  | uint64       | Gloas: Gwei the builder commits to pay the proposer from the builder registry (committed, not necessarily paid) |
+| f_bid_execution_payment      | uint64       | Gloas: Gwei the builder pays the proposer on the execution layer, outside the consensus layer |
+
+From Gloas (Glamsterdam, ePBS) the execution payload is revealed separately from the beacon block, so every `f_el_*` column (and `f_timestamp`) describes the payload the chain applied. When it was not applied they hold what the bid commits to (fee recipient, gas limit, block hash) and `f_timestamp` is the slot start. `f_*_requests_num` counts `parent_execution_requests`: requests of the parent's payload, applied by the consensus layer at this block.
 
 # Epoch Metrics (`t_epoch_metrics_summary`)
 
@@ -262,6 +268,8 @@ Config: `engine = ReplacingMergeTree ORDER BY f_index`
 | f_address   | string       | address to which the withdrawal should be sent |
 | f_amount    | uint64       | amount to be withdrawn (Gwei)                  |
 
+From Gloas the rows come from the applied execution payload, and a payload also carries builder withdrawals (builder payments to the proposer and builder exits). Those are paid out of the builder registry, not out of a validator balance: their `f_val_idx` is the builder index with `BUILDER_INDEX_FLAG` set (`f_val_idx >= 1099511627776`, that is 2^40). Filter them out with `f_val_idx < 1099511627776` when looking for validator withdrawals.
+
 # Reorgs (`t_reorgs`)
 
 Config: `engine = ReplacingMergeTree ORDER BY f_slot`
@@ -346,6 +354,47 @@ Blob *metadata* is unaffected and still comes from the block itself (`t_blob_sid
 
 > `t_blob_sidecars_events` is the pre-Fulu predecessor of this table (one row per whole blob). It can no longer receive rows because the `blob_sidecar` event is never emitted post-Fulu; migration `000038` renames it to `t_blob_sidecars_events_pre_fulu` to preserve its history.
 
+> From Gloas the `data_column_sidecar` event no longer carries `kzg_commitments` (they live in the block's execution payload bid), so `f_kzg_commitments` is empty and `f_num_commitments` is 0 on Gloas rows.
+
+# Execution Payload Bids (`t_execution_payload_bids`)
+
+Config: `engine = ReplacingMergeTree PARTITION BY intDiv(f_slot, 100000) ORDER BY (f_slot, f_source, f_builder_index, f_block_hash, f_value)`
+
+Gloas (ePBS, EIP-7732) execution payload bids, one row per bid, from two sources told apart by `f_source`:
+
+- `gossip`: every bid the beacon node accepts on the `execution_payload_bid` event stream, winner or not. Live only: rows start when goteth enters head mode (it subscribes before catching up to head) and there is no backfill, since bids are not part of the chain. goteth only subscribes when the node's config schedules Gloas.
+- `block`: the bid each proposed block committed to, read from the block. This is the winner of its slot, always present for every Gloas block goteth processes, self-builds included (`f_builder_index` 18446744073709551615, `f_value` 0). `f_arrival_timestamp_ms` is 0. On a reorg it is deleted and rewritten with the block; gossip rows stay.
+
+Gossip forwards only the first bid of each builder for a slot and parent, and only when it beats the best bid already seen for them. It never carries a bid with a non-zero `execution_payment` (a trusted bid), nor one for a proposer whose preferences the node has not seen. So gossip rows are at most one bid per builder, slot and parent, not every bid a builder signed, and the winner can be missing from them. The `block` row covers it.
+
+A winning bid that also came over gossip has one row of each source. To get each bid once with the winner flagged:
+
+```sql
+SELECT f_slot, f_builder_index, f_block_hash, f_value,
+       max(f_source = 'block') AS won,
+       minIf(f_arrival_timestamp_ms, f_source = 'gossip') AS gossip_arrival_ms
+FROM t_execution_payload_bids FINAL
+GROUP BY f_slot, f_builder_index, f_block_hash, f_value
+```
+
+| Column Name               | Type of Data | Description                                                                   |
+| ------------------------- | ------------ | ----------------------------------------------------------------------------- |
+| f_source                  | string       | `gossip` (seen on the event stream) or `block` (the winner, read from the block) |
+| f_arrival_timestamp_ms    | uint64       | timestamp at which goteth received the gossip event, 0 for `block` rows       |
+| f_slot                    | uint64       | slot the bid is for                                                           |
+| f_builder_index           | uint64       | builder_index of the builder that signed the bid                              |
+| f_value                   | uint64       | Gwei the builder commits to pay the proposer from the builder registry        |
+| f_execution_payment       | uint64       | Gwei the builder pays the proposer on the execution layer (trusted, always 0 on gossip) |
+| f_block_hash              | string       | hash of the execution payload the builder commits to                          |
+| f_parent_block_hash       | string       | execution block hash the payload builds on                                    |
+| f_parent_block_root       | string       | beacon block root the bid builds on                                           |
+| f_fee_recipient           | string       | fee recipient of the payload                                                  |
+| f_gas_limit               | uint64       | gas limit of the payload                                                      |
+| f_num_blobs               | uint16       | number of blob KZG commitments in the bid                                     |
+| f_execution_requests_root | string       | hash tree root of the execution requests the payload carries                  |
+
+The bid signature and `prev_randao` are not stored.
+
 # Block Rewards (`t_block_rewards`)
 
 Config: `engine = ReplacingMergeTree ORDER BY f_slot`
@@ -359,7 +408,7 @@ Config: `engine = ReplacingMergeTree ORDER BY f_slot`
 | f_cl_api_reward    | uint64       | Block reward gathered from the Beacon API regarding Consensus Layer (Gwei)                                                        |
 | f_relays           | []string     | List of relays that were offering this block's payload                                                                            |
 | f_builder_pubkey   | string       | The first of the builder pubkeys list that were submitting this block's payload (usually the same builder through several relays) |
-| f_bid_commission   | uint256      | Bid submitted with the payload: what the validator receives as a reward (Wei)                                                     |
+| f_bid_commission   | uint256      | Bid submitted with the payload: what the validator receives as a reward (Wei). From Gloas, when no relay reported the payload, the value of the external builder's bid (`f_bid_value` of `t_block_metrics`, in Wei) |
 
 # Slashings (`t_slashings`)
 

@@ -410,8 +410,12 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 			return
 		}
 
-		if newBlock.Root != oldBlock.Root { // only rewrite if stateroots are different
-			if block.Proposed { // keep orphans -> if previous block was proposed and roots have changed
+		// Rewrite when the block changed, or when only its Gloas payload did:
+		// an envelope revealed after the first download (or no longer served)
+		// changes the slot's EL rows under the same beacon block root.
+		rootChanged := newBlock.Root != oldBlock.Root
+		if rootChanged || newBlock.PayloadRevealed != oldBlock.PayloadRevealed {
+			if rootChanged && block.Proposed { // keep orphans -> if previous block was proposed and roots have changed
 				s.dbClient.PersistOrphans([]spec.AgnosticBlock{oldBlock})
 			}
 			s.dbClient.DeleteBlockMetrics(i)
