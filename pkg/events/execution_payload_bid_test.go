@@ -79,3 +79,27 @@ func TestABidWithoutAMessageIsSkipped(t *testing.T) {
 		})
 	}
 }
+
+// At shutdown the bid persister stops reading before the SSE stream is gone.
+// A bid arriving then found the channel full and blocked forever, holding the
+// client's event goroutine. Once the context is cancelled it is dropped.
+func TestABidAfterShutdownDoesNotBlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	e := NewEventsObj(ctx, nil)
+	e.ExecutionPayloadBidChan = make(chan spec.ExecutionPayloadBidRecord) // nobody reads it
+	cancel()
+
+	returned := make(chan struct{})
+	go func() {
+		e.HandleExecutionPayloadBidEvent(&apiv1.Event{
+			Topic: "execution_payload_bid",
+			Data:  &gloas.SignedExecutionPayloadBid{Message: &gloas.ExecutionPayloadBid{Slot: 1}},
+		})
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bid handler blocked after shutdown")
+	}
+}

@@ -106,4 +106,8 @@ require (
 
 replace github.com/attestantio/go-relay-client => ./go-relay-client
 
-replace github.com/attestantio/go-eth2-client => github.com/Zyra-V21/go-eth2-client v0.30.1-0.20261006121134-cd2b0dccbb35
+// The migalabs fork is upstream plus one commit, which accepts the
+// data_column_sidecar events that no longer carry kzg_commitments
+// (beacon-APIs #583, sent by Lighthouse since v8.3.0). Upstream still rejects
+// them as of v0.30.4: drop this once attestantio/go-eth2-client#353 is released.
+replace github.com/attestantio/go-eth2-client => github.com/migalabs/go-eth2-client v0.30.1-0.20261006121134-cd2b0dccbb35

@@ -5,6 +5,7 @@ import (
 
 	eth2_client_spec "github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/migalabs/goteth/pkg/spec"
 )
@@ -26,8 +27,23 @@ func (s *ChainAnalyzer) ProcessBlock(slot phase0.Slot) {
 		log.Errorf("context cancelled waiting for block at slot %d: %s", slot, err)
 		return
 	}
-	err = s.dbClient.PersistBlocks([]spec.AgnosticBlock{*block})
-	if err != nil {
+	// Held while the payload is read and its rows written, so a Gloas
+	// reconciliation of this slot cannot replace the payload halfway through.
+	unlock := s.payloadLocks.lock(slot)
+	s.persistPayloadRows(block)
+
+	s.processBLSToExecutionChanges(block)
+	s.processDeposits(block)
+	unlock()
+	s.processerBook.FreePage(routineKey)
+}
+
+// persistPayloadRows writes the rows of a block that depend on its execution
+// payload: the block row (payload columns, f_payload_revealed), its winning
+// bid, its withdrawals and the EL data (transactions, deposit logs, blobs).
+// The caller holds the slot's payloadLocks.
+func (s *ChainAnalyzer) persistPayloadRows(block *spec.AgnosticBlock) {
+	if err := s.dbClient.PersistBlocks([]spec.AgnosticBlock{*block}); err != nil {
 		log.Errorf("error persisting blocks: %s", err.Error())
 	}
 	s.processWinningBid(block)
@@ -35,10 +51,6 @@ func (s *ChainAnalyzer) ProcessBlock(slot phase0.Slot) {
 	s.processWithdrawals(block)
 
 	s.ProcessETH1Data(block)
-
-	s.processBLSToExecutionChanges(block)
-	s.processDeposits(block)
-	s.processerBook.FreePage(routineKey)
 }
 
 // processWinningBid stores the bid a Gloas block committed to as the winning
@@ -277,41 +289,129 @@ func (s *ChainAnalyzer) processBlobSidecars(block *spec.AgnosticBlock) {
 // last proposed block before nextState's first one (in currentState, or in
 // prevState when currentState's epoch had no block) and all but the last of
 // nextState. The last one is settled by the following epoch's pass.
-//
-// Rows already written from a dropped envelope (t_transactions, t_withdrawals)
-// are not deleted here.
 func (s *ChainAnalyzer) reconcileGloasPayloads(prevState, currentState, nextState *spec.AgnosticState) {
 	if nextState.Version < eth2_client_spec.DataVersionGloas || len(nextState.PayloadAvailability) == 0 {
 		return
 	}
 	for _, block := range settledGloasBlocks(prevState, currentState, nextState) {
-		applied := nextState.PayloadApplied(block.Slot)
-		if applied == block.PayloadRevealed {
+		if !canonicalIn(nextState, block) {
+			// A state downloaded during a reorg walk can still point at the
+			// orphaned block of a slot the walk had not reached. Its bit
+			// describes the canonical block, not this one.
+			log.Warnf("slot %d: block %s is not in the state's chain, not settling its payload", block.Slot, block.Root)
 			continue
 		}
-		// ProcessBlock for this slot may still be reading the payload
-		// (ProcessETH1Data fills AgnosticTransactions): let it finish before
-		// the payload is replaced under it.
-		s.processerBook.WaitUntilInactive(slotBarrierKey(block.Slot))
-		switch {
-		case applied && !block.PayloadRevealed:
-			if err := s.cli.RecoverExecutionPayload(block); err != nil {
-				log.Errorf("slot %d: %s", block.Slot, err)
-				continue
-			}
-			log.Warnf("slot %d: payload applied by the chain but missed at download, recovered", block.Slot)
-			s.processWithdrawals(block)
-			s.ProcessETH1Data(block)
-		case !applied && block.PayloadRevealed:
-			log.Warnf("slot %d: payload envelope was revealed but not applied by the chain, dropping it", block.Slot)
-			block.DropExecutionPayload()
-		default:
-			continue
+		s.settlePayload(block, nextState.PayloadApplied(block.Slot))
+	}
+}
+
+// canonicalIn reports whether block is the block state's chain has at its
+// slot. False when the state carries no block roots to tell.
+func canonicalIn(state *spec.AgnosticState, block *spec.AgnosticBlock) bool {
+	if len(state.BlockRoots) != spec.SlotsPerHistoricalRoot {
+		return false
+	}
+	return state.GetBlockRootAtSlot(block.Slot) == block.Root
+}
+
+// settlePayload gives block the payload status the chain settled on and, when
+// that changes it, rewrites the block's rows: the rows written from a payload
+// that was not applied (transactions, withdrawals, deposit logs, blobs) are
+// deleted, and those of a payload recovered late are written.
+//
+// The slot lock is held from the check to the last write, so ProcessBlock
+// cannot read the payload while it is replaced, nor write the old rows back
+// after they were deleted.
+func (s *ChainAnalyzer) settlePayload(block *spec.AgnosticBlock, applied bool) {
+	unlock := s.payloadLocks.lock(block.Slot)
+	defer unlock()
+
+	before := *block
+	if !s.alignPayload(block, applied) {
+		return
+	}
+	// The block row, the payload columns and the EL rows are block metrics:
+	// with those disabled nothing was written, and the in-memory change is all
+	// the rewards need.
+	if !s.metrics.Block {
+		return
+	}
+	s.deletePayloadRows(&before, block)
+	s.persistPayloadRows(block)
+}
+
+// alignPayload recovers or drops block's payload so that PayloadRevealed says
+// whether the chain applied it, and reports whether the block changed. A
+// payload the chain applied but no node serves is left as it is, with an error.
+// The caller holds the slot's payloadLocks.
+func (s *ChainAnalyzer) alignPayload(block *spec.AgnosticBlock, applied bool) bool {
+	if block.PayloadBid == nil || applied == block.PayloadRevealed {
+		return false
+	}
+	if applied {
+		if err := s.cli.RecoverExecutionPayload(block); err != nil {
+			log.Errorf("slot %d: %s", block.Slot, err)
+			return false
 		}
-		if err := s.dbClient.PersistBlocks([]spec.AgnosticBlock{*block}); err != nil {
-			log.Errorf("error re-persisting block %d: %s", block.Slot, err)
+		log.Warnf("slot %d: payload applied by the chain but missed at download, recovered", block.Slot)
+		return true
+	}
+	log.Warnf("slot %d: payload envelope was revealed but not applied by the chain, dropping it", block.Slot)
+	block.DropExecutionPayload()
+	return true
+}
+
+// deletePayloadRows deletes what was written for a slot before its block
+// changed to current: the slot's block metrics (block row, transactions,
+// withdrawals, blobs, the block-sourced winning bid, gossiped bids stay) and
+// the deposit logs of a Gloas payload current no longer carries, which are
+// keyed by EL block rather than slot.
+func (s *ChainAnalyzer) deletePayloadRows(old, current *spec.AgnosticBlock) {
+	if err := s.dbClient.DeleteBlockMetrics(old.Slot); err != nil {
+		log.Errorf("slot %d: could not delete the rows of the replaced block: %s", old.Slot, err)
+	}
+	if !s.metrics.Transactions {
+		return // deposit logs are only read with the transactions metric
+	}
+	if number, hash, ok := droppedPayloadELBlock(old, current); ok {
+		if err := s.dbClient.DeleteETH1Deposits(number, hash); err != nil {
+			log.Errorf("slot %d: could not delete the deposit logs of the replaced payload: %s", old.Slot, err)
 		}
 	}
+}
+
+// droppedPayloadELBlock returns the EL block number and hash of old's Gloas
+// payload when current does not carry that payload, the block whose deposit
+// logs are no longer part of the chain. The hash is formatted as the deposit
+// rows were written (common.Hash.String of the log).
+//
+// Gloas only. Before it the slot rewrite is what it always was, and adding a
+// DELETE to every pre-Gloas reorg would change mainnet for rows that are
+// almost never there.
+func droppedPayloadELBlock(old, current *spec.AgnosticBlock) (uint64, string, bool) {
+	if old.PayloadBid == nil || !old.HasExecutionPayload() {
+		return 0, "", false
+	}
+	if current.HasExecutionPayload() && current.ExecutionBlockHash() == old.ExecutionBlockHash() {
+		return 0, "", false
+	}
+	return old.ExecutionPayload.BlockNumber, common.Hash(old.ExecutionBlockHash()).String(), true
+}
+
+// payloadAppliedByChild reports whether child, the next proposed block of the
+// same chain, applied block's payload, and whether that can be told at all.
+// It is the test process_parent_execution_payload sets the parent's
+// execution_payload_availability bit on: the child's bid builds on the block
+// hash the parent's bid committed to.
+// https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/gloas/beacon-chain.md#new-process_parent_execution_payload
+func payloadAppliedByChild(block, child *spec.AgnosticBlock) (applied, known bool) {
+	if block == nil || child == nil || block.PayloadBid == nil || child.PayloadBid == nil {
+		return false, false
+	}
+	if !block.Proposed || !child.Proposed || child.ParentRoot != block.Root {
+		return false, false
+	}
+	return child.PayloadBid.ParentBlockHash == block.PayloadBid.BlockHash, true
 }
 
 // settledGloasBlocks returns the proposed Gloas blocks whose payload status

@@ -38,6 +38,8 @@ Config: `engine = ReplacingMergeTree ORDER BY f_slot`
 
 From Gloas (Glamsterdam, ePBS) the execution payload is revealed separately from the beacon block, so every `f_el_*` column (and `f_timestamp`) describes the payload the chain applied. When it was not applied they hold what the bid commits to (fee recipient, gas limit, block hash) and `f_timestamp` is the slot start. `f_*_requests_num` counts `parent_execution_requests`: requests of the parent's payload, applied by the consensus layer at this block.
 
+At download time a Gloas block only knows whether its payload envelope could be fetched, and a payload revealed too late is served but never applied. The status is settled from the state (`execution_payload_availability`) when the epoch after the block's child is processed, and from the child's bid when a reorg rewrites the slot: a payload the chain did not apply has its rows deleted (`t_transactions`, `t_withdrawals`, `t_eth1_deposits`, `t_blob_sidecars`) and the block row rewritten, and one the chain applied but that was missed at download is recovered and written. Until then the most recent blocks reflect what the beacon node served.
+
 # Epoch Metrics (`t_epoch_metrics_summary`)
 
 Config: `engine = ReplacingMergeTree ORDER BY f_epoch`

@@ -692,7 +692,12 @@ func (p ElectraMetrics) getParticipationFlags(attestation electra.Attestation, i
 // Gloas.
 //
 // The spec reads execution_payload_availability[parent_slot], where parent_slot
-// is the slot of the including block's parent (not data.slot).
+// is the slot of the including block's parent, not data.slot. Its note: "an
+// attestation can only receive the flag if it attests to the parent block. The
+// payload availability of the attested block is therefore tracked at
+// parent_slot, even when data.slot is a skipped slot." Reading data.slot
+// instead would find the bit of a skipped slot always clear and deny the head
+// flag to every correct index-1 vote cast after a missed slot.
 // https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/gloas/beacon-chain.md#modified-get_attestation_participation_flag_indices
 func (p ElectraMetrics) payloadMatches(attestation electra.Attestation, includedInBlock spec.AgnosticBlock) bool {
 	if includedInBlock.PayloadBid == nil {

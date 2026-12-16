@@ -86,9 +86,17 @@ func (s *ChainAnalyzer) AdvanceFinalized(newFinalizedSlot phase0.Slot) {
 				log.Warnf("cache block root: %s\nfinalized block root: %s", cacheBlockRoot, finalizedBlockRoot)
 				log.Warnf("block root for block (slot=%d) incorrect, redownload", cacheBlock.Slot)
 
-				s.dbClient.DeleteBlockMetrics(phase0.Slot(slot))
-				log.Infof("rewriting metrics for slot %d", slot)
+				unlockOld := s.payloadLocks.lock(phase0.Slot(slot))
+				oldBlock := *cacheBlock
+				unlockOld()
 				s.DownloadBlock(phase0.Slot(slot))
+				newBlock, err := s.downloadCache.BlockHistory.Wait(s.ctx, slot)
+				if err != nil {
+					log.Errorf("context cancelled waiting for block at slot %d: %s", slot, err)
+					return
+				}
+				s.deletePayloadRows(&oldBlock, newBlock)
+				log.Infof("rewriting metrics for slot %d", slot)
 				s.ProcessBlock(phase0.Slot(slot))
 				blocksChanged = true
 			}
@@ -390,6 +398,11 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 	// the walk. See rewriteStateMetrics for why not during it.
 	replaced := make([]phase0.Epoch, 0)
 
+	// The next proposed block above the slot being walked, as this walk
+	// re-downloaded it. The walk runs downwards, so it is already the new
+	// chain's block, and it says whether the chain applied the payload below.
+	var child *spec.AgnosticBlock
+
 	for reorgedSlots <= depth { // for every slot in the reorg
 
 		block, err := s.downloadCache.BlockHistory.Wait(s.ctx, SlotTo[uint64](i)) // first check that it was already in the cache
@@ -401,7 +414,11 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 			reorgedSlots += 1 // only count as reorged slot if there was a block porposed and we are not at the reorg slot
 		}
 		s.processerBook.WaitUntilInactive(slotBarrierKey(i)) // wait until has been processed
+		// Under the slot lock: the Gloas reconciliation may be replacing this
+		// block's payload, and it holds no processerBook key to wait on.
+		unlockOld := s.payloadLocks.lock(i)
 		oldBlock := *block
+		unlockOld()
 
 		s.DownloadBlock(i) // -> inserts into the queue and replaces old block
 		newBlock, err := s.downloadCache.BlockHistory.Wait(s.ctx, SlotTo[uint64](i))
@@ -410,15 +427,30 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 			return
 		}
 
+		// Gloas: whether the node serves the envelope is not whether the chain
+		// applied the payload (a late reveal is served but not applied, and
+		// reconcileGloasPayloads may already have dropped it). The child's bid
+		// says which, as it does for execution_payload_availability. With no
+		// child yet (the head), the payload stays as downloaded until the
+		// epoch's reconciliation settles it.
+		if newBlock.Proposed {
+			if applied, known := payloadAppliedByChild(newBlock, child); known {
+				unlock := s.payloadLocks.lock(i)
+				s.alignPayload(newBlock, applied)
+				unlock()
+			}
+			child = newBlock
+		}
+
 		// Rewrite when the block changed, or when only its Gloas payload did:
-		// an envelope revealed after the first download (or no longer served)
-		// changes the slot's EL rows under the same beacon block root.
+		// the chain applying (or not) a payload changes the slot's EL rows
+		// under the same beacon block root.
 		rootChanged := newBlock.Root != oldBlock.Root
 		if rootChanged || newBlock.PayloadRevealed != oldBlock.PayloadRevealed {
 			if rootChanged && block.Proposed { // keep orphans -> if previous block was proposed and roots have changed
 				s.dbClient.PersistOrphans([]spec.AgnosticBlock{oldBlock})
 			}
-			s.dbClient.DeleteBlockMetrics(i)
+			s.deletePayloadRows(&oldBlock, newBlock)
 			log.Infof("rewriting metrics for slot %d", i)
 			// write slot metrics
 			s.ProcessBlock(i)
@@ -451,6 +483,17 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 			}
 		}
 		i -= 1
+	}
+
+	// Each state was re-downloaded at its epoch's last slot, before the walk
+	// reached the lower slots, so it still points at their pre-reorg blocks.
+	// Point it at the blocks the walk downloaded, as AdvanceFinalized does,
+	// before anything is derived from it.
+	for _, epoch := range replaced {
+		if err := s.downloadCache.RefreshStateBlocks(s.ctx, uint64(epoch)); err != nil {
+			log.Errorf("failed to refresh state blocks for epoch %d: %s", epoch, err)
+			return
+		}
 	}
 
 	s.rewriteStateMetrics(replaced)

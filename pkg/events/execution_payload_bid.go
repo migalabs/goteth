@@ -62,12 +62,16 @@ func (e *Events) HandleExecutionPayloadBidEvent(event *apiv1.Event) {
 		return
 	}
 
-	// A blocking send, like the data column one: the point of the table is
-	// that no bid is missing, and this only holds up the bid stream's own
-	// reader, not the head one.
-	e.ExecutionPayloadBidChan <- spec.ExecutionPayloadBidRecord{
+	// Blocking while the indexer runs: the point of the table is that no bid
+	// is missing, and this only holds up the bid stream's own reader, not the
+	// head one. Not past shutdown, though: once the consumer has stopped
+	// nothing drains the channel, and a send on a full one would never return.
+	select {
+	case e.ExecutionPayloadBidChan <- spec.ExecutionPayloadBidRecord{
 		Source:    spec.BidSourceGossip,
 		Timestamp: timestamp,
 		Bid:       *signed.Message,
+	}:
+	case <-e.ctx.Done():
 	}
 }

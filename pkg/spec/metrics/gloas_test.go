@@ -106,6 +106,8 @@ func TestGloasPayloadMatches(t *testing.T) {
 		{"same slot", false, 99, 0, true},
 		// Vote at a later slot pointing at P (slot 100 has no new root in the
 		// state, so it is not same-slot): index must equal parent availability.
+		// Slot 100 was missed, so its own bit is clear: these cases also pin
+		// that the bit is read at parent_slot (99), not at data.slot.
 		{"full parent index 1", true, 100, 1, true},
 		{"full parent index 0", true, 100, 0, false},
 		{"empty parent index 0", false, 100, 0, true},

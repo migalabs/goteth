@@ -83,13 +83,7 @@ func (s *APIClient) RequestBeaconBlock(slot phase0.Slot) (*local_spec.AgnosticBl
 	// fill in block size on custom block using RequestBlockByHash
 	// shows error inside function if ELApi is not defined
 	if customBlock.HasExecutionPayload() {
-		block, err := s.RequestExecutionBlockByHash(common.Hash(customBlock.ExecutionPayload.BlockHash))
-		if err != nil {
-			log.Errorf("cannot request block by hash: %s", err)
-		}
-		if block != nil {
-			customBlock.ExecutionPayload.PayloadSize = uint32(block.Size())
-		}
+		s.fillPayloadSize(&customBlock)
 	}
 
 	stateRoot, err := s.RequestStateRoot(slot)
@@ -231,4 +225,15 @@ func (s *APIClient) RequestCurrentHead() phase0.Slot {
 	}
 
 	return head.Data.Header.Message.Slot
+}
+
+// fillPayloadSize sets the payload size from the EL block of the same hash.
+func (s *APIClient) fillPayloadSize(block *local_spec.AgnosticBlock) {
+	elBlock, err := s.RequestExecutionBlockByHash(common.Hash(block.ExecutionPayload.BlockHash))
+	if err != nil {
+		log.Errorf("cannot request block by hash: %s", err)
+	}
+	if elBlock != nil {
+		block.ExecutionPayload.PayloadSize = uint32(elBlock.Size())
+	}
 }
