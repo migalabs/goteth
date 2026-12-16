@@ -398,19 +398,19 @@ func (s *ChainAnalyzer) deletePayloadRows(old, current *spec.AgnosticBlock) {
 // The carrier is looked for among the cached blocks of the next two epochs. One
 // not downloaded yet writes its rows when it is processed, after the delete.
 func (s *ChainAnalyzer) restoreCarriedRows(dropped phase0.Slot) {
+	if !s.metrics.Block {
+		return // nothing was written, the reorg paths call this regardless
+	}
 	findCarrier(dropped, func(slot phase0.Slot) bool {
-		if !s.downloadCache.BlockHistory.Available(uint64(slot)) {
-			return false
-		}
-		block, err := s.downloadCache.BlockHistory.Wait(s.ctx, uint64(slot))
-		if err != nil {
-			return false
-		}
 		// Slots ascend from the caller's, so a caller holding its own slot's
-		// lock takes this one in a fixed order.
+		// lock takes this one in a fixed order (see slotLocks).
 		unlock := s.payloadLocks.lock(slot)
 		defer unlock()
-		if !carriesRevealedPayload(block) {
+		// Read under the lock, so a reorg replacing this block cannot hand
+		// over the orphan; and without waiting, so an evicted slot is skipped
+		// rather than waited for with the caller's lock held.
+		block, ok := s.downloadCache.BlockHistory.Get(uint64(slot))
+		if !ok || !carriesRevealedPayload(block) {
 			return false
 		}
 		s.processWithdrawals(block)

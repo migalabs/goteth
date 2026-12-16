@@ -17,8 +17,12 @@ import (
 // payload while it is being replaced.
 //
 // A slot's mutex exists only while someone holds or waits for it, so the map
-// does not grow with the chain. Nothing takes two slot locks at once, so the
-// order they are taken in cannot deadlock.
+// does not grow with the chain.
+//
+// Lock order: a holder may take a second slot's lock only for a higher slot
+// (restoreCarriedRows, called with the dropped slot's lock held, takes the
+// carrier's). Every other holder takes one lock at a time. Keep it that way:
+// taking a lower slot while holding a higher one could deadlock.
 type slotLocks struct {
 	mu    sync.Mutex
 	locks map[phase0.Slot]*slotLock

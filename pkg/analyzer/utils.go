@@ -145,6 +145,14 @@ func (m *AgnosticMap[T]) Delete(key uint64) {
 
 }
 
+// Get returns the value for key if it is in the map, without waiting for it.
+func (m *AgnosticMap[T]) Get(key uint64) (*T, bool) {
+	m.Lock()
+	defer m.Unlock()
+	value, ok := m.m[key]
+	return value, ok
+}
+
 func (m *AgnosticMap[T]) Available(key uint64) bool {
 	m.Lock()
 	// Unlock cannot be deferred so we can unblock Set() while waiting
