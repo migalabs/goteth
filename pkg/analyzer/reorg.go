@@ -189,8 +189,10 @@ func (s *ChainAnalyzer) AdvanceFinalized(newFinalizedSlot phase0.Slot) {
 				epoch, stateRootChanged, blocksChanged,
 				(epoch >= 1 && epochsWithChangedBlocks[epoch-1]) || (epoch >= 2 && epochsWithChangedBlocks[epoch-2]))
 			wrote := s.ProcessStateTransitionMetrics(phase0.Epoch(epoch))
-			// The rows were deleted just above. If nothing replaced them the
-			// epoch is a hole, and the debt is what gets it rewritten later.
+			// The epoch row and proposer duties were deleted just above (the
+			// validator rewards are replaced in place, not deleted). If nothing
+			// replaced them the epoch is a hole, and the debt is what gets it
+			// rewritten later.
 			// Settling only here is the point: clearing it on the way in threw
 			// the debt away before knowing whether it had been paid (#291).
 			s.settleReprocess(epoch, wrote)
@@ -268,7 +270,7 @@ func (s *ChainAnalyzer) settleReprocess(epoch uint64, wrote bool) {
 	if attempts >= maxReprocessAttempts {
 		delete(s.pendingReprocess, epoch)
 		delete(s.reprocessAttempts, epoch)
-		log.Errorf("epoch %d could not be reprocessed after %d attempts; its derived rows are missing and nothing further will retry them",
+		log.Errorf("epoch %d could not be reprocessed after %d attempts; its derived rows are missing or stale and nothing further will retry them",
 			epoch, maxReprocessAttempts)
 		return
 	}
