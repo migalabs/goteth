@@ -74,6 +74,10 @@ func (s *ChainAnalyzer) ProcessStateTransitionMetrics(epoch phase0.Epoch) bool {
 		return false
 	}
 
+	// Gloas: settle each block's payload against the chain before any pass
+	// reads it (withdrawals in the reward, block rows, EL data).
+	s.reconcileGloasPayloads(prevState, currentState, nextState)
+
 	bundle, err := metrics.StateMetricsByForkVersion(nextState, currentState, prevState, s.cli.Api)
 	if err != nil {
 		s.processerBook.FreePage(routineKey)
@@ -420,6 +424,14 @@ func (s *ChainAnalyzer) getSingleBlockRewards(
 			}
 		}
 	}
+	// Gloas (ePBS): an external builder commits to pay the proposer the bid
+	// value, from the builder registry, plus the execution payment, on the
+	// execution layer. Use it when no relay reported a delivered bid.
+	if block.PayloadBid != nil && uint64(block.PayloadBid.BuilderIndex) != spec.BuilderIndexSelfBuild &&
+		len(relayAddresses) == 0 {
+		bidCommission = spec.BidCommissionWei(block.PayloadBid)
+	}
+
 	return db.BlockReward{
 		Slot:           slot,
 		CLManualReward: clManualReward,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	bitfield "github.com/OffchainLabs/go-bitfield"
 	"github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/altair"
@@ -15,7 +16,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	local_spec "github.com/migalabs/goteth/pkg/spec"
 	"github.com/migalabs/goteth/pkg/utils"
-	bitfield "github.com/prysmaticlabs/go-bitfield"
 )
 
 var (
@@ -75,14 +75,15 @@ func (s *APIClient) RequestBeaconBlock(slot phase0.Slot) (*local_spec.AgnosticBl
 		return &local_spec.AgnosticBlock{}, fmt.Errorf("unable to parse Beacon Block at slot %d: %s", slot, err.Error())
 	}
 
+	// Gloas: the payload travels in a separate envelope.
+	if err := s.attachExecutionPayload(&customBlock); err != nil {
+		log.Errorf("cannot attach execution payload to block at slot %d: %s", slot, err)
+	}
+
 	// fill in block size on custom block using RequestBlockByHash
 	// shows error inside function if ELApi is not defined
-	block, err := s.RequestExecutionBlockByHash(common.Hash(customBlock.ExecutionPayload.BlockHash))
-	if err != nil {
-		log.Errorf("cannot request block by hash: %s", err)
-	}
-	if block != nil {
-		customBlock.ExecutionPayload.PayloadSize = uint32(block.Size())
+	if customBlock.HasExecutionPayload() {
+		s.fillPayloadSize(&customBlock)
 	}
 
 	stateRoot, err := s.RequestStateRoot(slot)
@@ -224,4 +225,15 @@ func (s *APIClient) RequestCurrentHead() phase0.Slot {
 	}
 
 	return head.Data.Header.Message.Slot
+}
+
+// fillPayloadSize sets the payload size from the EL block of the same hash.
+func (s *APIClient) fillPayloadSize(block *local_spec.AgnosticBlock) {
+	elBlock, err := s.RequestExecutionBlockByHash(common.Hash(block.ExecutionPayload.BlockHash))
+	if err != nil {
+		log.Errorf("cannot request block by hash: %s", err)
+	}
+	if elBlock != nil {
+		block.ExecutionPayload.PayloadSize = uint32(elBlock.Size())
+	}
 }

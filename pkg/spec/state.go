@@ -7,6 +7,7 @@ import (
 
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/altair"
+	"github.com/attestantio/go-eth2-client/spec/capella"
 	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
@@ -77,6 +78,9 @@ type AgnosticState struct {
 	DepositBalanceToConsume        phase0.Gwei                           // balance to consume for deposits, used for Electra Fork
 	Eth1DepositIndex               uint64                                // index of the next deposit request to be processed, used for Electra Fork
 	DepositRequestsStartIndex      uint64                                // index of the next deposit request to be processed, used for Electra Fork
+	// Gloas (ePBS)
+	PayloadAvailability        []uint8               // execution_payload_availability bitvector (bit = slot % SLOTS_PER_HISTORICAL_ROOT)
+	PayloadExpectedWithdrawals []*capella.Withdrawal // withdrawals deducted by the last process_withdrawals, owed by the next applied payload
 }
 
 func GetCustomState(bstate spec.VersionedBeaconState, duties EpochDuties) (AgnosticState, error) {
@@ -99,6 +103,8 @@ func GetCustomState(bstate spec.VersionedBeaconState, duties EpochDuties) (Agnos
 		return NewElectraState(bstate, duties), nil
 	case spec.DataVersionFulu:
 		return NewFuluState(bstate, duties), nil
+	case spec.DataVersionGloas:
+		return NewGloasState(bstate, duties), nil
 	default:
 		return AgnosticState{}, fmt.Errorf("could not figure out the Beacon State Fork Version: %s", bstate.Version)
 	}
@@ -196,6 +202,12 @@ func (p *AgnosticState) CalculateWithdrawals() {
 	p.Withdrawals = make([]phase0.Gwei, len(p.Validators))
 	for _, block := range p.Blocks {
 		for _, withdrawal := range block.ExecutionPayload.Withdrawals {
+			// Gloas builder withdrawals reuse the Withdrawal container with
+			// BUILDER_INDEX_FLAG set on the index: they pay out of the builder
+			// registry, not out of any validator balance.
+			if IsBuilderWithdrawal(withdrawal) {
+				continue
+			}
 			p.Withdrawals[withdrawal.ValidatorIndex] += withdrawal.Amount
 			p.WithdrawalsNum += 1
 			p.TotalWithdrawalsAmount += withdrawal.Amount
@@ -622,4 +634,65 @@ func NewFuluState(bstate spec.VersionedBeaconState, duties EpochDuties) Agnostic
 	ProcessAltairAttestations(&fuluObj, bstate.Fulu.PreviousEpochParticipation)
 
 	return fuluObj
+}
+
+// This Wrapper is meant to include all necessary data from the Gloas Fork
+func NewGloasState(bstate spec.VersionedBeaconState, duties EpochDuties) AgnosticState {
+	gloasObj := AgnosticState{
+		Version:                    bstate.Version,
+		Balances:                   bstate.Gloas.Balances,
+		Validators:                 bstate.Gloas.Validators,
+		EpochStructs:               duties,
+		Epoch:                      phase0.Epoch(bstate.Gloas.Slot / SlotsPerEpoch),
+		Slot:                       bstate.Gloas.Slot,
+		BlockRoots:                 bstate.Gloas.BlockRoots,
+		SyncCommittee:              *bstate.Gloas.CurrentSyncCommittee,
+		GenesisTimestamp:           bstate.Gloas.GenesisTime,
+		CurrentJustifiedCheckpoint: *bstate.Gloas.CurrentJustifiedCheckpoint,
+		LatestBlockHeader:          bstate.Gloas.LatestBlockHeader,
+		PendingConsolidations:      bstate.Gloas.PendingConsolidations,
+		PendingPartialWithdrawals:  bstate.Gloas.PendingPartialWithdrawals,
+		DepositBalanceToConsume:    bstate.Gloas.DepositBalanceToConsume,
+		PendingDeposits:            bstate.Gloas.PendingDeposits,
+		CurrentFinalizedCheckpoint: *bstate.Gloas.FinalizedCheckpoint,
+		Eth1DepositIndex:           bstate.Gloas.ETH1DepositIndex,
+		DepositRequestsStartIndex:  bstate.Gloas.DepositRequestsStartIndex,
+		PayloadAvailability:        bstate.Gloas.ExecutionPayloadAvailability,
+		PayloadExpectedWithdrawals: bstate.Gloas.PayloadExpectedWithdrawals,
+	}
+
+	gloasObj.Setup()
+
+	ProcessAltairAttestations(&gloasObj, bstate.Gloas.PreviousEpochParticipation)
+
+	return gloasObj
+}
+
+// LastProposedBlock returns the last proposed block of the first state that
+// has one, or nil. Called with (currentState, prevState) it finds the block the
+// first block of nextState builds on, also when currentState's whole epoch was
+// missed.
+func LastProposedBlock(states ...*AgnosticState) *AgnosticBlock {
+	for _, state := range states {
+		if state == nil {
+			continue
+		}
+		for i := len(state.Blocks) - 1; i >= 0; i-- {
+			if state.Blocks[i] != nil && state.Blocks[i].Proposed {
+				return state.Blocks[i]
+			}
+		}
+	}
+	return nil
+}
+
+// PayloadApplied reports whether the payload committed to at slot was applied
+// by its canonical child (execution_payload_availability). Only meaningful on a
+// Gloas state, for slots strictly before the state's last block.
+func (p AgnosticState) PayloadApplied(slot phase0.Slot) bool {
+	idx := uint64(slot) % SlotsPerHistoricalRoot
+	if idx/8 >= uint64(len(p.PayloadAvailability)) {
+		return false
+	}
+	return p.PayloadAvailability[idx/8]&(1<<(idx%8)) != 0
 }

@@ -40,7 +40,11 @@ var (
 		f_snappy_size_bytes,
 		f_compression_time_ms,
 		f_decompression_time_ms,
-		f_payload_size_bytes)
+		f_payload_size_bytes,
+		f_payload_revealed,
+		f_bid_builder_index,
+		f_bid_value,
+		f_bid_execution_payment)
 		VALUES`
 	selectLastSlotQuery = `
 		SELECT f_slot
@@ -84,6 +88,10 @@ func blocksInput(blocks []spec.AgnosticBlock) proto.Input {
 		f_snappy_size_bytes          proto.ColFloat32
 		f_compression_time_ms        proto.ColFloat32
 		f_decompression_time_ms      proto.ColFloat32
+		f_payload_revealed           proto.ColBool
+		f_bid_builder_index          proto.ColUInt64
+		f_bid_value                  proto.ColUInt64
+		f_bid_execution_payment      proto.ColUInt64
 	)
 	for _, block := range blocks {
 		f_timestamp.Append(uint64(block.ExecutionPayload.Timestamp))
@@ -138,6 +146,19 @@ func blocksInput(blocks []spec.AgnosticBlock) proto.Input {
 		f_compression_time_ms.Append(float32(utils.DurationToFloat64Millis(block.CompressionTime)))
 		f_decompression_time_ms.Append(float32(utils.DurationToFloat64Millis(block.DecompressionTime)))
 
+		// ePBS (Gloas). Pre-Gloas blocks carry their payload inline and have no bid.
+		if block.PayloadBid != nil {
+			f_payload_revealed.Append(block.PayloadRevealed)
+			f_bid_builder_index.Append(uint64(block.PayloadBid.BuilderIndex))
+			f_bid_value.Append(uint64(block.PayloadBid.Value))
+			f_bid_execution_payment.Append(uint64(block.PayloadBid.ExecutionPayment))
+		} else {
+			f_payload_revealed.Append(block.Proposed)
+			f_bid_builder_index.Append(spec.BuilderIndexSelfBuild)
+			f_bid_value.Append(0)
+			f_bid_execution_payment.Append(0)
+		}
+
 	}
 
 	return proto.Input{
@@ -168,6 +189,10 @@ func blocksInput(blocks []spec.AgnosticBlock) proto.Input {
 		{Name: "f_compression_time_ms", Data: f_compression_time_ms},
 		{Name: "f_decompression_time_ms", Data: f_decompression_time_ms},
 		{Name: "f_payload_size_bytes", Data: f_payload_size_bytes},
+		{Name: "f_payload_revealed", Data: f_payload_revealed},
+		{Name: "f_bid_builder_index", Data: f_bid_builder_index},
+		{Name: "f_bid_value", Data: f_bid_value},
+		{Name: "f_bid_execution_payment", Data: f_bid_execution_payment},
 	}
 }
 
@@ -198,15 +223,11 @@ func (s *DBService) DeleteBlockMetrics(slot phase0.Slot) error {
 	if err != nil {
 		return err
 	}
-	err = s.Delete(DeletableObject{
+	return s.Delete(DeletableObject{
 		query: deleteBlobsQuery,
 		table: blobsTable,
 		args:  []any{slot},
 	})
-	if err != nil {
-		return err
-	}
-	return nil
 }
 
 func (p *DBService) PersistBlocks(data []spec.AgnosticBlock) error {

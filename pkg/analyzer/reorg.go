@@ -86,9 +86,17 @@ func (s *ChainAnalyzer) AdvanceFinalized(newFinalizedSlot phase0.Slot) {
 				log.Warnf("cache block root: %s\nfinalized block root: %s", cacheBlockRoot, finalizedBlockRoot)
 				log.Warnf("block root for block (slot=%d) incorrect, redownload", cacheBlock.Slot)
 
-				s.dbClient.DeleteBlockMetrics(phase0.Slot(slot))
-				log.Infof("rewriting metrics for slot %d", slot)
+				unlockOld := s.payloadLocks.lock(phase0.Slot(slot))
+				oldBlock := *cacheBlock
+				unlockOld()
 				s.DownloadBlock(phase0.Slot(slot))
+				newBlock, err := s.downloadCache.BlockHistory.Wait(s.ctx, slot)
+				if err != nil {
+					log.Errorf("context cancelled waiting for block at slot %d: %s", slot, err)
+					return
+				}
+				s.deletePayloadRows(&oldBlock, newBlock)
+				log.Infof("rewriting metrics for slot %d", slot)
 				s.ProcessBlock(phase0.Slot(slot))
 				blocksChanged = true
 			}
@@ -181,8 +189,10 @@ func (s *ChainAnalyzer) AdvanceFinalized(newFinalizedSlot phase0.Slot) {
 				epoch, stateRootChanged, blocksChanged,
 				(epoch >= 1 && epochsWithChangedBlocks[epoch-1]) || (epoch >= 2 && epochsWithChangedBlocks[epoch-2]))
 			wrote := s.ProcessStateTransitionMetrics(phase0.Epoch(epoch))
-			// The rows were deleted just above. If nothing replaced them the
-			// epoch is a hole, and the debt is what gets it rewritten later.
+			// The epoch row and proposer duties were deleted just above (the
+			// validator rewards are replaced in place, not deleted). If nothing
+			// replaced them the epoch is a hole, and the debt is what gets it
+			// rewritten later.
 			// Settling only here is the point: clearing it on the way in threw
 			// the debt away before knowing whether it had been paid (#291).
 			s.settleReprocess(epoch, wrote)
@@ -260,7 +270,7 @@ func (s *ChainAnalyzer) settleReprocess(epoch uint64, wrote bool) {
 	if attempts >= maxReprocessAttempts {
 		delete(s.pendingReprocess, epoch)
 		delete(s.reprocessAttempts, epoch)
-		log.Errorf("epoch %d could not be reprocessed after %d attempts; its derived rows are missing and nothing further will retry them",
+		log.Errorf("epoch %d could not be reprocessed after %d attempts; its derived rows are missing or stale and nothing further will retry them",
 			epoch, maxReprocessAttempts)
 		return
 	}
@@ -390,6 +400,11 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 	// the walk. See rewriteStateMetrics for why not during it.
 	replaced := make([]phase0.Epoch, 0)
 
+	// The next proposed block above the slot being walked, as this walk
+	// re-downloaded it. The walk runs downwards, so it is already the new
+	// chain's block, and it says whether the chain applied the payload below.
+	var child *spec.AgnosticBlock
+
 	for reorgedSlots <= depth { // for every slot in the reorg
 
 		block, err := s.downloadCache.BlockHistory.Wait(s.ctx, SlotTo[uint64](i)) // first check that it was already in the cache
@@ -401,7 +416,11 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 			reorgedSlots += 1 // only count as reorged slot if there was a block porposed and we are not at the reorg slot
 		}
 		s.processerBook.WaitUntilInactive(slotBarrierKey(i)) // wait until has been processed
+		// Under the slot lock: the Gloas reconciliation may be replacing this
+		// block's payload, and it holds no processerBook key to wait on.
+		unlockOld := s.payloadLocks.lock(i)
 		oldBlock := *block
+		unlockOld()
 
 		s.DownloadBlock(i) // -> inserts into the queue and replaces old block
 		newBlock, err := s.downloadCache.BlockHistory.Wait(s.ctx, SlotTo[uint64](i))
@@ -410,11 +429,28 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 			return
 		}
 
-		if newBlock.Root != oldBlock.Root { // only rewrite if stateroots are different
-			if block.Proposed { // keep orphans -> if previous block was proposed and roots have changed
+		// Gloas: whether the node serves the envelope is not whether the chain
+		// applied the payload (a late reveal is served but not applied, and
+		// reconcileGloasPayloads may already have dropped it). See
+		// reorgPayloadStatus for what decides it instead.
+		if newBlock.Proposed {
+			if applied, known := reorgPayloadStatus(&oldBlock, newBlock, child); known {
+				unlock := s.payloadLocks.lock(i)
+				s.alignPayload(newBlock, applied)
+				unlock()
+			}
+			child = newBlock
+		}
+
+		// Rewrite when the block changed, or when only its Gloas payload did:
+		// the chain applying (or not) a payload changes the slot's EL rows
+		// under the same beacon block root.
+		rootChanged := newBlock.Root != oldBlock.Root
+		if rootChanged || newBlock.PayloadRevealed != oldBlock.PayloadRevealed {
+			if rootChanged && block.Proposed { // keep orphans -> if previous block was proposed and roots have changed
 				s.dbClient.PersistOrphans([]spec.AgnosticBlock{oldBlock})
 			}
-			s.dbClient.DeleteBlockMetrics(i)
+			s.deletePayloadRows(&oldBlock, newBlock)
 			log.Infof("rewriting metrics for slot %d", i)
 			// write slot metrics
 			s.ProcessBlock(i)
@@ -483,6 +519,19 @@ func (s *ChainAnalyzer) rewriteStateMetrics(epochs []phase0.Epoch) {
 	// that last case from turning into a hole.
 	ensureThenDelete := func(epoch phase0.Epoch) error {
 		s.ensureDependencyStates(uint64(epoch))
+		// Each replaced state was re-downloaded at its epoch's last slot,
+		// before the walk reached the lower slots, so it still points at their
+		// pre-reorg blocks. Point it at the blocks the walk downloaded, as
+		// AdvanceFinalized does, before anything is derived from it. After
+		// ensureDependencyStates, so the state and its blocks are in the cache
+		// and the waits inside return at once rather than block on an evicted
+		// epoch while handleReorgMu is held.
+		if !s.downloadCache.StateHistory.Available(uint64(epoch)) {
+			return fmt.Errorf("state %d is not in the cache, its blocks were not refreshed", epoch)
+		}
+		if err := s.downloadCache.RefreshStateBlocks(s.ctx, uint64(epoch)); err != nil {
+			return fmt.Errorf("refreshing the blocks of state %d: %w", epoch, err)
+		}
 		return s.dbClient.DeleteStateMetrics(epoch)
 	}
 	rewriteInOrder(epochs, ensureThenDelete, s.ProcessStateTransitionMetrics)
