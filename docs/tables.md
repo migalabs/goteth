@@ -38,7 +38,7 @@ Config: `engine = ReplacingMergeTree ORDER BY f_slot`
 
 From Gloas (Glamsterdam, ePBS) the execution payload is revealed separately from the beacon block, so every `f_el_*` column (and `f_timestamp`) describes the payload the chain applied. When it was not applied they hold what the bid commits to (fee recipient, gas limit, block hash) and `f_timestamp` is the slot start. `f_*_requests_num` counts `parent_execution_requests`: requests of the parent's payload, applied by the consensus layer at this block.
 
-At download time a Gloas block only knows whether its payload envelope could be fetched, and a payload revealed too late is served but never applied. The status is settled from the state (`execution_payload_availability`) when the epoch after the block's child is processed, and from the child's bid when a reorg rewrites the slot: a payload the chain did not apply has its rows deleted (`t_transactions`, `t_withdrawals`, `t_eth1_deposits`, `t_blob_sidecars`) and the block row rewritten, and one the chain applied but that was missed at download is recovered and written. Until then the most recent blocks reflect what the beacon node served.
+At download time a Gloas block only knows whether its payload envelope could be fetched, and a payload revealed too late is served but never applied. The status is settled from the state (`execution_payload_availability`) when the epoch after the block's child is processed, and from the child's bid when a reorg rewrites the slot: a payload the chain did not apply has its rows deleted (`t_transactions`, `t_withdrawals`, `t_builder_withdrawals`, `t_eth1_deposits`, `t_blob_sidecars`) and the block row rewritten, and one the chain applied but that was missed at download is recovered and written. Until then the most recent blocks reflect what the beacon node served.
 
 # Epoch Metrics (`t_epoch_metrics_summary`)
 
@@ -270,7 +270,21 @@ Config: `engine = ReplacingMergeTree ORDER BY f_index`
 | f_address   | string       | address to which the withdrawal should be sent |
 | f_amount    | uint64       | amount to be withdrawn (Gwei)                  |
 
-From Gloas the rows come from the applied execution payload, and a payload also carries builder withdrawals (builder payments to the proposer and builder exits). Those are paid out of the builder registry, not out of a validator balance: their `f_val_idx` is the builder index with `BUILDER_INDEX_FLAG` set (`f_val_idx >= 1099511627776`, that is 2^40). Filter them out with `f_val_idx < 1099511627776` when looking for validator withdrawals.
+From Gloas the rows come from the applied execution payload. A payload also carries builder withdrawals, which are stored in `t_builder_withdrawals`, so every row here is a validator's.
+
+# Builder Withdrawals (`t_builder_withdrawals`)
+
+Config: `engine = ReplacingMergeTree ORDER BY f_index`
+
+Gloas withdrawals paid out of the builder registry rather than out of a validator balance: mostly a builder paying the proposer's fee recipient the value of its bid (settled when the next block applies the payload, or at the epoch boundary when it is not applied but the payment reached its attestation quorum), and builders withdrawing their own balance. In the payload their `validator_index` is the builder index with `BUILDER_INDEX_FLAG` (2^40) set. Migration 41 moved the rows written to `t_withdrawals` before it here.
+
+| Column Name     | Type of Data | Description                                                 |
+| --------------- | ------------ | ----------------------------------------------------------- |
+| f_slot          | uint64       | slot of the block whose applied payload carried it          |
+| f_index         | uint64       | withdrawal index (global, shared with validator withdrawals) |
+| f_builder_index | uint64       | builder index (`validator_index` without the flag)          |
+| f_address       | string       | address the withdrawal pays                                 |
+| f_amount        | uint64       | amount paid (Gwei)                                          |
 
 # Reorgs (`t_reorgs`)
 
@@ -410,7 +424,7 @@ Config: `engine = ReplacingMergeTree ORDER BY f_slot`
 | f_cl_api_reward    | uint64       | Block reward gathered from the Beacon API regarding Consensus Layer (Gwei)                                                        |
 | f_relays           | []string     | List of relays that were offering this block's payload                                                                            |
 | f_builder_pubkey   | string       | The first of the builder pubkeys list that were submitting this block's payload (usually the same builder through several relays) |
-| f_bid_commission   | uint256      | Bid submitted with the payload: what the validator receives as a reward (Wei). From Gloas, when no relay reported the payload, the value of the external builder's bid (`f_bid_value` of `t_block_metrics`, in Wei) |
+| f_bid_commission   | uint256      | Bid submitted with the payload: what the validator receives as a reward (Wei). From Gloas, when no relay reported the payload, what the external builder's bid commits to pay: `f_bid_value` plus `f_bid_execution_payment` of `t_block_metrics`, in Wei. Committed, not necessarily paid: the value is paid when the payload is applied, otherwise only if the payment reached its attestation quorum (see `t_builder_withdrawals`), and the execution payment is a trusted payment on the execution layer that consensus never checks |
 
 # Slashings (`t_slashings`)
 

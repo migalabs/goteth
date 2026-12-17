@@ -223,15 +223,11 @@ func (s *DBService) DeleteBlockMetrics(slot phase0.Slot) error {
 	if err != nil {
 		return err
 	}
-	err = s.Delete(DeletableObject{
+	return s.Delete(DeletableObject{
 		query: deleteBlobsQuery,
 		table: blobsTable,
 		args:  []any{slot},
 	})
-	if err != nil {
-		return err
-	}
-	return s.DeleteBlockExecutionPayloadBids(slot)
 }
 
 func (p *DBService) PersistBlocks(data []spec.AgnosticBlock) error {

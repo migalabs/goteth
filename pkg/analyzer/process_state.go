@@ -424,13 +424,12 @@ func (s *ChainAnalyzer) getSingleBlockRewards(
 			}
 		}
 	}
-	// Gloas (ePBS): an external builder pays the proposer the bid value out of
-	// the builder registry. Use it when no relay reported a delivered bid.
+	// Gloas (ePBS): an external builder commits to pay the proposer the bid
+	// value, from the builder registry, plus the execution payment, on the
+	// execution layer. Use it when no relay reported a delivered bid.
 	if block.PayloadBid != nil && uint64(block.PayloadBid.BuilderIndex) != spec.BuilderIndexSelfBuild &&
 		len(relayAddresses) == 0 {
-		bidCommission = new(big.Int).Mul(
-			new(big.Int).SetUint64(uint64(block.PayloadBid.Value)),
-			big.NewInt(1_000_000_000))
+		bidCommission = spec.BidCommissionWei(block.PayloadBid)
 	}
 
 	return db.BlockReward{

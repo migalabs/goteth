@@ -117,6 +117,7 @@ func attachEnvelope(block *local_spec.AgnosticBlock, envelope *gloas.ExecutionPa
 		block.ExecutionPayload.Timestamp = uint64(genesis.Unix()) + uint64(block.Slot)*local_spec.SlotSeconds
 	}
 	if err != nil {
+		block.PayloadFetchFailed = true
 		return err
 	}
 	log.Infof("execution payload for slot %d was not revealed (builder index %d)", block.Slot, block.PayloadBid.BuilderIndex)

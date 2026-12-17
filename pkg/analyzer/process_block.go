@@ -187,22 +187,19 @@ func (s *ChainAnalyzer) processBLSToExecutionChanges(block *spec.AgnosticBlock) 
 }
 
 func (s *ChainAnalyzer) processWithdrawals(block *spec.AgnosticBlock) {
-	var withdrawals []spec.Withdrawal
-	for _, item := range block.ExecutionPayload.Withdrawals {
-		withdrawals = append(withdrawals, spec.Withdrawal{
-			Slot:           block.Slot,
-			Index:          item.Index,
-			ValidatorIndex: item.ValidatorIndex,
-			Address:        item.Address,
-			Amount:         item.Amount,
-		})
-	}
+	// Gloas builder withdrawals go to their own table: their validator_index
+	// is a flagged builder index, not a validator.
+	withdrawals, builderWithdrawals := spec.SplitWithdrawals(block.Slot, block.ExecutionPayload.Withdrawals)
 
 	err := s.dbClient.PersistWithdrawals(withdrawals)
 	if err != nil {
 		log.Errorf("error persisting withdrawals: %s", err.Error())
 	}
-
+	if len(builderWithdrawals) > 0 {
+		if err := s.dbClient.PersistBuilderWithdrawals(builderWithdrawals); err != nil {
+			log.Errorf("error persisting builder withdrawals: %s", err.Error())
+		}
+	}
 }
 
 func (s *ChainAnalyzer) processTransactions(block *spec.AgnosticBlock, receipts []*types.Receipt) error {
@@ -363,12 +360,24 @@ func (s *ChainAnalyzer) alignPayload(block *spec.AgnosticBlock, applied bool) bo
 
 // deletePayloadRows deletes what was written for a slot before its block
 // changed to current: the slot's block metrics (block row, transactions,
-// withdrawals, blobs, the block-sourced winning bid, gossiped bids stay) and
-// the deposit logs of a Gloas payload current no longer carries, which are
-// keyed by EL block rather than slot.
+// withdrawals, blobs), for Gloas its builder withdrawals and block-sourced
+// winning bid (gossiped bids stay), and the deposit logs of a Gloas payload
+// current no longer carries, which are keyed by EL block rather than slot.
 func (s *ChainAnalyzer) deletePayloadRows(old, current *spec.AgnosticBlock) {
 	if err := s.dbClient.DeleteBlockMetrics(old.Slot); err != nil {
 		log.Errorf("slot %d: could not delete the rows of the replaced block: %s", old.Slot, err)
+	}
+	// Whatever happened above: a failed delete must not leave the replaced
+	// block's winning bid next to the new one. Only Gloas blocks have a bid or
+	// builder withdrawals, so a pre-Gloas rewrite sends no DELETE to their
+	// tables.
+	if old.PayloadBid != nil || current.PayloadBid != nil {
+		if err := s.dbClient.DeleteBlockExecutionPayloadBids(old.Slot); err != nil {
+			log.Errorf("slot %d: could not delete the winning bid of the replaced block: %s", old.Slot, err)
+		}
+		if err := s.dbClient.DeleteBuilderWithdrawals(old.Slot); err != nil {
+			log.Errorf("slot %d: could not delete the builder withdrawals of the replaced block: %s", old.Slot, err)
+		}
 	}
 	number, hash, dropped := droppedPayloadELBlock(old, current)
 	if !dropped {
@@ -387,8 +396,9 @@ func (s *ChainAnalyzer) deletePayloadRows(old, current *spec.AgnosticBlock) {
 //
 // A payload the chain did not apply leaves its withdrawals owed: the next
 // payload carries the same ones, with the same withdrawal indices, and on the
-// same EL block number. t_withdrawals is keyed by withdrawal index alone and
-// t_eth1_deposits by block number and deposit index, so the two copies can
+// same EL block number. t_withdrawals and t_builder_withdrawals are keyed by
+// withdrawal index alone and t_eth1_deposits by block number and deposit
+// index, so the two copies can
 // collapse into one row, and which one survives depends on insertion order,
 // which historical mode does not fix. Deleting the dropped slot's rows can
 // then delete the carrying payload's only copy. Writing that payload's rows
@@ -471,6 +481,29 @@ func payloadAppliedByChild(block, child *spec.AgnosticBlock) (applied, known boo
 		return false, false
 	}
 	return child.PayloadBid.ParentBlockHash == block.PayloadBid.BlockHash, true
+}
+
+// reorgPayloadStatus decides whether the payload of newBlock, as a reorg walk
+// re-downloaded it, counts as applied, and whether that can be told at all.
+//
+// The child's bid says it when the walk has one (payloadAppliedByChild). The
+// top block of the walk has no child yet, and no state records its payload
+// either: execution_payload_availability is set by the child. For it, the
+// status already known for the same block stands, so a late envelope the node
+// serves now cannot bring back the rows of a payload a slower download, or the
+// reconciliation, left out. Not when the earlier envelope fetch failed: that
+// status says nothing. A different block, or one whose fetch failed, is left
+// as downloaded, and the epoch's reconciliation settles it once its child
+// exists.
+func reorgPayloadStatus(oldBlock, newBlock, child *spec.AgnosticBlock) (applied, known bool) {
+	if applied, known := payloadAppliedByChild(newBlock, child); known {
+		return applied, true
+	}
+	if newBlock.PayloadBid != nil && newBlock.Proposed && oldBlock.Proposed && oldBlock.Root == newBlock.Root &&
+		!oldBlock.PayloadFetchFailed {
+		return oldBlock.PayloadRevealed, true
+	}
+	return false, false
 }
 
 // settledGloasBlocks returns the proposed Gloas blocks whose payload status

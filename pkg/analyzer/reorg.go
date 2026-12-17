@@ -431,12 +431,10 @@ func (s *ChainAnalyzer) HandleReorg(newReorg v1.ChainReorgEvent) {
 
 		// Gloas: whether the node serves the envelope is not whether the chain
 		// applied the payload (a late reveal is served but not applied, and
-		// reconcileGloasPayloads may already have dropped it). The child's bid
-		// says which, as it does for execution_payload_availability. With no
-		// child yet (the head), the payload stays as downloaded until the
-		// epoch's reconciliation settles it.
+		// reconcileGloasPayloads may already have dropped it). See
+		// reorgPayloadStatus for what decides it instead.
 		if newBlock.Proposed {
-			if applied, known := payloadAppliedByChild(newBlock, child); known {
+			if applied, known := reorgPayloadStatus(&oldBlock, newBlock, child); known {
 				unlock := s.payloadLocks.lock(i)
 				s.alignPayload(newBlock, applied)
 				unlock()

@@ -118,6 +118,9 @@ func TestAttachEnvelopeStampsTheSlotStartWhenTheFetchFailed(t *testing.T) {
 	if block.PayloadRevealed {
 		t.Error("a payload that was not fetched is marked revealed")
 	}
+	if !block.PayloadFetchFailed {
+		t.Error("a failed fetch is not marked, so it would pass for a withheld payload")
+	}
 }
 
 func TestAttachEnvelopeStampsTheSlotStartWhenWithheld(t *testing.T) {

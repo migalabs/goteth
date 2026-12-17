@@ -268,3 +268,39 @@ func TestCarriesRevealedPayload(t *testing.T) {
 		})
 	}
 }
+
+// The top block of a reorg walk has no child. A late envelope the node serves
+// now must not bring back a payload that the earlier download, or the
+// reconciliation, left out: the status known for the same block stands.
+func TestReorgPayloadStatus(t *testing.T) {
+	withheld := revealedGloasBlock()
+	withheld.DropExecutionPayload()
+	served := revealedGloasBlock() // the walk re-downloaded it with the late envelope
+	other := revealedGloasBlock()
+	other.Root = settleRoot(0x20)
+	fetchFailed := revealedGloasBlock()
+	fetchFailed.DropExecutionPayload()
+	fetchFailed.PayloadFetchFailed = true
+	child := &spec.AgnosticBlock{Slot: 101, Root: settleRoot(0x11), ParentRoot: served.Root, Proposed: true,
+		PayloadBid: &gloas.ExecutionPayloadBid{ParentBlockHash: phase0.Hash32{0x99}}} // EMPTY parent
+
+	for name, tc := range map[string]struct {
+		old, new, child *spec.AgnosticBlock
+		applied, known  bool
+	}{
+		"child decides":                      {served, served, child, false, true},
+		"top block keeps its known status":   {withheld, served, nil, false, true},
+		"top block, revealed both times":     {revealedGloasBlock(), served, nil, true, true},
+		"top block replaced by another one":  {withheld, other, nil, false, false},
+		"top block whose first fetch failed": {fetchFailed, served, nil, false, false},
+		"top block was a missed slot":        {&spec.AgnosticBlock{Slot: 100, Root: served.Root}, served, nil, false, false},
+		"pre-Gloas top block":                {&spec.AgnosticBlock{Slot: 100, Root: served.Root, Proposed: true}, &spec.AgnosticBlock{Slot: 100, Root: served.Root, Proposed: true}, nil, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			applied, known := reorgPayloadStatus(tc.old, tc.new, tc.child)
+			if applied != tc.applied || known != tc.known {
+				t.Errorf("got (applied %v, known %v), want (%v, %v)", applied, known, tc.applied, tc.known)
+			}
+		})
+	}
+}

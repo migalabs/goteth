@@ -93,6 +93,7 @@ func (r *DBService) initMonitorMetrics() {
 		valRewardsTable,
 		valRewardsAggregationTable,
 		withdrawalsTable,
+		builderWithdrawalsTable,
 		slashingsTable,
 		blsToExecutionChangeTable,
 		depositsTable,

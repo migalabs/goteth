@@ -143,6 +143,7 @@ type PersistableObject[
 		spec.ValidatorRewards |
 		spec.ValidatorRewardsAggregation |
 		spec.Withdrawal |
+		spec.BuilderWithdrawal |
 		HeadEvent |
 		spec.AgnosticBlobSidecar |
 		spec.DataColumnSidecarEventWrapper |

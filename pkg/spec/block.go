@@ -52,6 +52,10 @@ type AgnosticBlock struct {
 	// before Gloas; PayloadRevealed is only meaningful when PayloadBid is set.
 	PayloadBid      *gloas.ExecutionPayloadBid
 	PayloadRevealed bool
+	// PayloadFetchFailed marks a Gloas block whose envelope could not be
+	// fetched (not a 404): PayloadRevealed false then says nothing about the
+	// payload. Not persisted.
+	PayloadFetchFailed bool
 }
 
 // HasExecutionPayload reports whether ExecutionPayload holds a real payload:
@@ -556,6 +560,7 @@ func (b *AgnosticBlock) ApplyExecutionPayloadEnvelope(envelope *gloas.ExecutionP
 		PayloadSize:   b.ExecutionPayload.PayloadSize,
 	}
 	b.PayloadRevealed = true
+	b.PayloadFetchFailed = false
 	return nil
 }
 
@@ -574,6 +579,7 @@ func (b *AgnosticBlock) DropExecutionPayload() {
 	}
 	b.ExecutionPayload = payload
 	b.PayloadRevealed = false
+	b.PayloadFetchFailed = false
 }
 
 func gloasAttestationsToElectra(in []*gloas.Attestation) []*electra.Attestation {
