@@ -33,11 +33,6 @@ var (
 		f_block_experimental_reward,
 		f_inclusion_delay) VALUES`
 
-	deleteValidatorRewardsInEpochQuery = `
-		DELETE FROM %s
-		WHERE f_epoch = $1;
-	`
-
 	deleteValidatorRewardsUntilEpochQuery = `
 		DELETE FROM %s
 		WHERE f_epoch <= $1;

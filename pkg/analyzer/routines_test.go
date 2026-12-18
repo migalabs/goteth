@@ -9,7 +9,7 @@ import (
 )
 
 // flushRecorder is a thread-safe fake flush target for
-// batchDataColumnSidecarEvents. It records call and row counts only; the
+// batchEvents. It records call and row counts only; the
 // batch slice itself is reused by the batcher and must not be retained.
 type flushRecorder struct {
 	mu    sync.Mutex
@@ -62,7 +62,7 @@ func startBatcher(maxBatch int, stopped func() bool) *batcherHarness {
 		finished: make(chan struct{}),
 	}
 	go func() {
-		batchDataColumnSidecarEvents(h.events, h.tick, h.done, h.stopped, maxBatch, h.rec.flush)
+		batchEvents(h.events, h.tick, h.done, h.stopped, maxBatch, h.rec.flush)
 		close(h.finished)
 	}()
 	return h

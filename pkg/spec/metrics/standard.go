@@ -91,7 +91,7 @@ func StateMetricsByForkVersion(
 
 	case spec.DataVersionDeneb:
 		return NewDenebMetrics(nextState, currentState, prevState), nil
-	case spec.DataVersionElectra, spec.DataVersionFulu:
+	case spec.DataVersionElectra, spec.DataVersionFulu, spec.DataVersionGloas:
 		electraMetrics, err := NewElectraMetrics(nextState, currentState, prevState)
 		if err != nil {
 			return nil, err

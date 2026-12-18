@@ -61,6 +61,7 @@ type ChainAnalyzer struct {
 	reprocessAttempts               map[uint64]int        // how many times each pending epoch has been attempted, so a debt that cannot be paid is abandoned loudly rather than retried forever (#291). Guarded by advanceFinalizedMu.
 	aggregatedEpochsInWindow        map[phase0.Epoch]bool // set of unique epochs aggregated in current window; prevents double-counting on reprocessing (#255)
 	epochBoundaryStateRoots         sync.Map              // slot -> phase0.Root, caches state roots from Head SSE events at epoch boundaries
+	payloadLocks                    slotLocks             // excludes ProcessBlock and the Gloas payload reconciliation from the same slot's block and rows
 
 	initTime    time.Time
 	PromMetrics *prom_metrics.PrometheusMetrics // metrics to be stored to prometheus

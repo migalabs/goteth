@@ -23,6 +23,12 @@ var (
 			f_signature,
 			f_amount)
 		VALUES`
+
+	// Keyed by EL block, not slot: the table has no slot column. The block
+	// number narrows the scan to the sorting key, the hash picks the payload.
+	deleteETH1DepositsQuery = `
+		DELETE FROM %s
+		WHERE f_block_number = $1 AND f_block_hash = $2;`
 )
 
 func eth1DepositsInput(eth1Deposits []spec.ETH1Deposit) proto.Input {
@@ -92,4 +98,14 @@ func (p *DBService) PersistETH1Deposits(data []spec.ETH1Deposit) error {
 		log.Errorf("error persisting eth1Deposits: %s", err.Error())
 	}
 	return err
+}
+
+// DeleteETH1Deposits removes the deposit-contract logs read from the payload
+// with this EL block number and hash, for a payload the chain did not keep.
+func (p *DBService) DeleteETH1Deposits(blockNumber uint64, blockHash string) error {
+	return p.Delete(DeletableObject{
+		query: deleteETH1DepositsQuery,
+		table: eth1DepositsTable,
+		args:  []any{blockNumber, blockHash},
+	})
 }
