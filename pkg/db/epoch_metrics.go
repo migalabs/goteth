@@ -263,14 +263,16 @@ func (s *DBService) DeleteStateMetrics(epoch phase0.Epoch) error {
 		return err
 	}
 
-	// Validator rewards are written at nextState, so they belong to epoch.
-	if err := s.Delete(DeletableObject{
-		query: deleteValidatorRewardsInEpochQuery,
-		table: valRewardsTable,
-		args:  []any{epoch},
-	}); err != nil {
-		return err
-	}
+	// Validator rewards (written at nextState, so they belong to epoch) are
+	// not deleted here. t_validator_rewards_summary is a ReplacingMergeTree on
+	// (f_epoch, f_val_idx), so the rewrite replaces each row: the last insert
+	// wins at merge time and FINAL reads see it at once. A DELETE on it is a
+	// mutation over every part of the table, whatever the epoch: on Hoodi
+	// (1.2M validators, 1.4 TiB unpartitioned) each one read about 1 TiB and
+	// took 210 s on up to 13 cores, once per rewritten epoch.
+	// If the rewrite fails, the old rows stay (stale, not missing) until the
+	// carried epoch is rewritten. Non-FINAL reads may count an epoch twice
+	// until the old and new parts merge.
 
 	return nil
 }

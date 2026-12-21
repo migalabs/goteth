@@ -74,6 +74,10 @@ func (s *ChainAnalyzer) ProcessStateTransitionMetrics(epoch phase0.Epoch) bool {
 		return false
 	}
 
+	// Gloas: settle each block's payload against the chain before any pass
+	// reads it (withdrawals in the reward, block rows, EL data).
+	s.reconcileGloasPayloads(prevState, currentState, nextState)
+
 	bundle, err := metrics.StateMetricsByForkVersion(nextState, currentState, prevState, s.cli.Api)
 	if err != nil {
 		s.processerBook.FreePage(routineKey)
@@ -344,6 +348,12 @@ func (s *ChainAnalyzer) processEpochValRewards(bundle metrics.StateMetrics) {
 				s.aggregatedEpochsInWindow = make(map[phase0.Epoch]bool)
 			}
 		}
+		if epoch > s.endEpochAggregation {
+			// The window only advances when it has all its epochs: one that never arrives stalls
+			// the aggregation for good, so make it visible.
+			log.Warnf("epoch %d arrived after the rewards aggregation window %d-%d, which has %d of %d epochs: it is not aggregated",
+				epoch, s.startEpochAggregation, s.endEpochAggregation, len(s.aggregatedEpochsInWindow), s.rewardsAggregationEpochs)
+		}
 
 		s.validatorsRewardsAggregationsMu.Unlock()
 	}
@@ -414,6 +424,14 @@ func (s *ChainAnalyzer) getSingleBlockRewards(
 			}
 		}
 	}
+	// Gloas (ePBS): an external builder commits to pay the proposer the bid
+	// value, from the builder registry, plus the execution payment, on the
+	// execution layer. Use it when no relay reported a delivered bid.
+	if block.PayloadBid != nil && uint64(block.PayloadBid.BuilderIndex) != spec.BuilderIndexSelfBuild &&
+		len(relayAddresses) == 0 {
+		bidCommission = spec.BidCommissionWei(block.PayloadBid)
+	}
+
 	return db.BlockReward{
 		Slot:           slot,
 		CLManualReward: clManualReward,

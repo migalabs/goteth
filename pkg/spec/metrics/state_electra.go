@@ -7,6 +7,8 @@ import (
 
 	"slices"
 
+	ethspec "github.com/attestantio/go-eth2-client/spec"
+	"github.com/attestantio/go-eth2-client/spec/capella"
 	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/migalabs/goteth/pkg/spec"
@@ -46,6 +48,11 @@ func (p *ElectraMetrics) InitBundle(nextState *spec.AgnosticState,
 }
 
 func (p *ElectraMetrics) PreProcessBundle() error {
+
+	if !p.baseMetrics.CurrentState.EmptyStateRoot() &&
+		p.baseMetrics.NextState.Version >= ethspec.DataVersionGloas {
+		applyGloasWithdrawals(p.baseMetrics.PrevState, p.baseMetrics.CurrentState, p.baseMetrics.NextState)
+	}
 
 	if !p.baseMetrics.CurrentState.EmptyStateRoot() {
 		if err := p.ProcessAttestations(); err != nil {
@@ -148,6 +155,46 @@ func getActivationExitChurnLimit(state *spec.AgnosticState) uint64 {
 	)
 }
 
+// https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/gloas/beacon-chain.md#new-get_activation_churn_limit
+func getActivationChurnLimitGloas(state *spec.AgnosticState) uint64 {
+	churn := spec.Uint64Max(
+		spec.MinPerEpochChurnLimitElectra,
+		uint64(state.TotalActiveBalance)/spec.ChurnLimitQuotientGloas,
+	)
+	churn = churn - churn%uint64(spec.EffectiveBalanceInc)
+	return spec.Uint64Min(spec.MaxPerEpochActivationChurnLimitGloas, churn)
+}
+
+// https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/gloas/beacon-chain.md#modified-get_consolidation_churn_limit
+func getConsolidationChurnLimitGloas(state *spec.AgnosticState) uint64 {
+	churn := uint64(state.TotalActiveBalance) / spec.ConsolidationChurnLimitQuotientGloas
+	return churn - churn%uint64(spec.EffectiveBalanceInc)
+}
+
+// depositChurnLimit is the churn process_pending_deposits consumes: the
+// activation/exit churn up to Fulu, the activation-only churn from Gloas
+// (EIP-8061). The epoch transition runs with the rules of the state's fork.
+func depositChurnLimit(state *spec.AgnosticState) uint64 {
+	if state.Version >= ethspec.DataVersionGloas {
+		return getActivationChurnLimitGloas(state)
+	}
+	return getActivationExitChurnLimit(state)
+}
+
+// consolidationChurnLimit dispatches get_consolidation_churn_limit by fork.
+func consolidationChurnLimit(state *spec.AgnosticState) uint64 {
+	return consolidationChurnLimitFor(state.Version, state)
+}
+
+// consolidationChurnLimitFor applies the rules of fork version to state's
+// total active balance.
+func consolidationChurnLimitFor(version ethspec.DataVersion, state *spec.AgnosticState) uint64 {
+	if version >= ethspec.DataVersionGloas {
+		return getConsolidationChurnLimitGloas(state)
+	}
+	return getConsolidationChurnLimit(state)
+}
+
 // https://github.com/ethereum/consensus-specs/blob/dev/specs/electra/beacon-chain.md#new-get_consolidation_churn_limit
 func getConsolidationChurnLimit(state *spec.AgnosticState) uint64 {
 	// Return the churn limit for the current epoch dedicated to consolidations.
@@ -233,7 +280,13 @@ func (p ElectraMetrics) processConsolidationRequest(consolidationRequest *electr
 		return spec.ConsolidationRequestResultQueueFull
 	}
 	// If there is too little available consolidation churn limit, consolidation requests are ignored
-	churnLimit := getConsolidationChurnLimit(currentState)
+	// The requests are processed in NextState's blocks, so its fork rules apply
+	// (at the Gloas fork epoch CurrentState is still Fulu).
+	version := currentState.Version
+	if p.baseMetrics.NextState != nil {
+		version = p.baseMetrics.NextState.Version
+	}
+	churnLimit := consolidationChurnLimitFor(version, currentState)
 	if churnLimit <= spec.MinActivationBalance {
 		return spec.ConsolidationRequestResultTotalBalanceTooLow
 	}
@@ -608,7 +661,8 @@ func (p ElectraMetrics) getParticipationFlags(attestation electra.Attestation, i
 
 	matchingSource := attestation.Data.Source.Root == justifiedCheckpoint
 	matchingTarget := matchingSource && targetRoot == attestation.Data.Target.Root
-	matchingHead := matchingTarget && attestation.Data.BeaconBlockRoot == headRoot
+	matchingHead := matchingTarget && attestation.Data.BeaconBlockRoot == headRoot &&
+		p.payloadMatches(attestation, includedInBlock)
 
 	// the attestation must be included maximum in the next epoch
 	// the worst case scenario is an attestation to the slot 31, which gives a max inclusion delay of 32
@@ -629,6 +683,71 @@ func (p ElectraMetrics) getParticipationFlags(attestation electra.Attestation, i
 	}
 
 	return result
+}
+
+// payloadMatches is the Gloas (EIP-7732) payload constraint on the timely-head
+// flag (get_attestation_participation_flag_indices): data.index carries the
+// attester's view of payload availability, and it must match whether the
+// parent of the including block had its payload applied. Always true before
+// Gloas.
+//
+// The spec reads execution_payload_availability[parent_slot], where parent_slot
+// is the slot of the including block's parent, not data.slot. Its note: "an
+// attestation can only receive the flag if it attests to the parent block. The
+// payload availability of the attested block is therefore tracked at
+// parent_slot, even when data.slot is a skipped slot." Reading data.slot
+// instead would find the bit of a skipped slot always clear and deny the head
+// flag to every correct index-1 vote cast after a missed slot.
+// https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/gloas/beacon-chain.md#modified-get_attestation_participation_flag_indices
+func (p ElectraMetrics) payloadMatches(attestation electra.Attestation, includedInBlock spec.AgnosticBlock) bool {
+	if includedInBlock.PayloadBid == nil {
+		return true
+	}
+	data := attestation.Data
+	if p.isAttestationSameSlot(data) {
+		return true
+	}
+	parent := p.findProposedBlock(includedInBlock.ParentRoot)
+	if parent == nil {
+		log.Warnf("parent %s of block %d not in the bundle, cannot check payload availability", includedInBlock.ParentRoot, includedInBlock.Slot)
+		return true
+	}
+	// The spec value: the availability bit of the parent slot, set before the
+	// attestations are processed. Fall back to the bid hash check, which sets
+	// the same bit, if the state does not carry the vector.
+	applied := includedInBlock.PayloadBid.ParentBlockHash == parent.ExecutionBlockHash()
+	if len(p.baseMetrics.NextState.PayloadAvailability) > 0 {
+		applied = p.baseMetrics.NextState.PayloadApplied(parent.Slot)
+	}
+	payloadIndex := phase0.CommitteeIndex(0)
+	if applied {
+		payloadIndex = 1
+	}
+	return data.Index == payloadIndex
+}
+
+// https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/gloas/beacon-chain.md#new-is_attestation_same_slot
+func (p ElectraMetrics) isAttestationSameSlot(data *phase0.AttestationData) bool {
+	if data.Slot == 0 {
+		return true
+	}
+	slotRoot := p.baseMetrics.NextState.GetBlockRootAtSlot(data.Slot)
+	prevRoot := p.baseMetrics.NextState.GetBlockRootAtSlot(data.Slot - 1)
+	return data.BeaconBlockRoot == slotRoot && data.BeaconBlockRoot != prevRoot
+}
+
+func (p ElectraMetrics) findProposedBlock(root phase0.Root) *spec.AgnosticBlock {
+	for _, state := range []*spec.AgnosticState{p.baseMetrics.NextState, p.baseMetrics.CurrentState, p.baseMetrics.PrevState} {
+		if state == nil {
+			continue
+		}
+		for _, block := range state.Blocks {
+			if block.Proposed && block.Root == root {
+				return block
+			}
+		}
+	}
+	return nil
 }
 
 // // https://github.com/ethereum/consensus-specs/blob/dev/specs/electra/beacon-chain.md#new-process_pending_consolidations
@@ -773,7 +892,7 @@ func (p ElectraMetrics) processDepositsForRewardCalculation(currentState *spec.A
 	// Use nextState's finalized checkpoint because process_justification_and_finalization
 	// runs BEFORE process_pending_deposits in the same epoch transition, updating the checkpoint.
 	finalizedSlot := spec.ComputeStartSlotAtEpoch(nextState.CurrentFinalizedCheckpoint.Epoch)
-	availableForProcessing := currentState.DepositBalanceToConsume + phase0.Gwei(getActivationExitChurnLimit(currentState))
+	availableForProcessing := currentState.DepositBalanceToConsume + phase0.Gwei(depositChurnLimit(currentState))
 	processedAmount := phase0.Gwei(0)
 	nextDepositIndex := uint64(0)
 
@@ -925,7 +1044,7 @@ func (p *ElectraMetrics) processPendingDepositsFor(state *spec.AgnosticState) {
 	}
 
 	nextEpoch := state.Epoch + 1
-	availableForProcessing := state.DepositBalanceToConsume + phase0.Gwei(getActivationExitChurnLimit(state))
+	availableForProcessing := state.DepositBalanceToConsume + phase0.Gwei(depositChurnLimit(state))
 	processedAmount := phase0.Gwei(0)
 	nextDepositIndex := uint64(0)
 	finalizedSlot := spec.ComputeStartSlotAtEpoch(state.CurrentFinalizedCheckpoint.Epoch)
@@ -997,4 +1116,76 @@ func (p *ElectraMetrics) processPendingDepositsFor(state *spec.AgnosticState) {
 	}
 	state.DepositsProcessed = processedDeposits
 	state.PendingDepositsProcessed = true
+}
+
+// applyGloasWithdrawals replaces nextState.Withdrawals (summed from the payloads
+// of nextState's blocks) with what the consensus layer actually deducted between
+// currentState and nextState, which is what the balance delta in EpochReward
+// has to be corrected by.
+//
+// In Gloas a block B deducts its expected withdrawals W(B) in process_withdrawals
+// only when its parent's payload was applied, and stores them in
+// payload_expected_withdrawals. The payload built on B then has to carry W(B),
+// but it may be withheld, revealed too late, or reorged to EMPTY, so the
+// payloads seen in the epoch are not the deductions. Let D1..Dk be the blocks
+// of the epoch whose parent was FULL (the ones that deducted). The payload
+// applied at Dj is the parent's, which carries the previous deduction: W(D0)
+// for D1, where D0 is the last deduction before the epoch (currentState's
+// payload_expected_withdrawals), and W(Dj-1) for the rest. nextState's
+// payload_expected_withdrawals is W(Dk). Therefore
+//
+//	deducted = sum(applied payload withdrawals) - currentState.pew + nextState.pew
+//
+// which only reads payloads the chain marks as applied. Pre-Gloas parents
+// (the fork boundary) deducted under Fulu rules already and are left out, and
+// a pre-Gloas currentState has no pew. Builder withdrawals are skipped: they
+// leave the builder registry, not a validator balance. The parent of
+// nextState's first block is looked up in prevState when currentState's whole
+// epoch was missed.
+// https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.6/specs/gloas/beacon-chain.md#modified-process_withdrawals
+func applyGloasWithdrawals(prevState, currentState, nextState *spec.AgnosticState) {
+	deducted := make([]int64, len(nextState.Validators))
+	count := int64(0) // withdrawal entries, same telescoping as the amounts
+	add := func(ws []*capella.Withdrawal, sign int64) {
+		for _, w := range ws {
+			if spec.IsBuilderWithdrawal(w) || int(w.ValidatorIndex) >= len(deducted) {
+				continue
+			}
+			deducted[w.ValidatorIndex] += sign * int64(w.Amount)
+			count += sign
+		}
+	}
+
+	parent := spec.LastProposedBlock(currentState, prevState)
+	for _, block := range nextState.Blocks {
+		if !block.Proposed {
+			continue
+		}
+		if parent != nil && parent.PayloadBid != nil && nextState.PayloadApplied(parent.Slot) {
+			if !parent.PayloadRevealed {
+				log.Errorf("slot %d: payload applied by the chain but not held, the withdrawals it carried are missing from epoch %d rewards", parent.Slot, nextState.Epoch)
+			}
+			add(parent.ExecutionPayload.Withdrawals, 1)
+		}
+		parent = block
+	}
+	if currentState.Version >= ethspec.DataVersionGloas {
+		add(currentState.PayloadExpectedWithdrawals, -1)
+	}
+	add(nextState.PayloadExpectedWithdrawals, 1)
+
+	nextState.Withdrawals = make([]phase0.Gwei, len(nextState.Validators))
+	nextState.WithdrawalsNum = uint64(max(count, 0))
+	nextState.TotalWithdrawalsAmount = 0
+	for idx, amount := range deducted {
+		if amount < 0 {
+			log.Errorf("validator %d: negative withdrawal deduction %d at epoch %d, ignoring", idx, amount, nextState.Epoch)
+			continue
+		}
+		if amount == 0 {
+			continue
+		}
+		nextState.Withdrawals[idx] = phase0.Gwei(amount)
+		nextState.TotalWithdrawalsAmount += phase0.Gwei(amount)
+	}
 }

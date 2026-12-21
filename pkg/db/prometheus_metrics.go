@@ -77,6 +77,7 @@ func (r *DBService) initMonitorMetrics() {
 	tablesArr := []string{
 		blobsTable,
 		dataColumnEventsTable,
+		executionPayloadBidsTable,
 		blockRewardsTable,
 		blocksTable,
 		epochsTable,
@@ -92,6 +93,7 @@ func (r *DBService) initMonitorMetrics() {
 		valRewardsTable,
 		valRewardsAggregationTable,
 		withdrawalsTable,
+		builderWithdrawalsTable,
 		slashingsTable,
 		blsToExecutionChangeTable,
 		depositsTable,

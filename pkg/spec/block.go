@@ -11,6 +11,7 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/capella"
 	"github.com/attestantio/go-eth2-client/spec/electra"
+	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/migalabs/goteth/pkg/utils"
 	"github.com/sirupsen/logrus"
@@ -46,6 +47,34 @@ type AgnosticBlock struct {
 	ElectraAttestations      []*electra.Attestation
 	ElectraAttesterSlashings []*electra.AttesterSlashing
 	ExecutionRequests        *electra.ExecutionRequests
+	// Gloas (ePBS): the block commits to a builder bid and the payload travels
+	// in a separate envelope that may never be revealed. PayloadBid is nil
+	// before Gloas; PayloadRevealed is only meaningful when PayloadBid is set.
+	PayloadBid      *gloas.ExecutionPayloadBid
+	PayloadRevealed bool
+	// PayloadFetchFailed marks a Gloas block whose envelope could not be
+	// fetched (not a 404): PayloadRevealed false then says nothing about the
+	// payload. Not persisted.
+	PayloadFetchFailed bool
+}
+
+// HasExecutionPayload reports whether ExecutionPayload holds a real payload:
+// any proposed pre-Gloas block, or a Gloas block whose envelope was revealed.
+func (b AgnosticBlock) HasExecutionPayload() bool {
+	if !b.Proposed {
+		return false
+	}
+	return b.PayloadBid == nil || b.PayloadRevealed
+}
+
+// ExecutionBlockHash is the EL block hash this block builds the chain to: the
+// payload hash before Gloas, the committed bid hash from Gloas on (set even
+// when the envelope is withheld).
+func (b AgnosticBlock) ExecutionBlockHash() phase0.Hash32 {
+	if b.PayloadBid != nil {
+		return b.PayloadBid.BlockHash
+	}
+	return b.ExecutionPayload.BlockHash
 }
 
 // This Wrapper is meant to include all common objects across Ethereum Hard Fork Specs
@@ -121,6 +150,8 @@ func GetCustomBlock(block spec.VersionedSignedBeaconBlock) (AgnosticBlock, error
 		return NewElectraBlock(block), nil
 	case spec.DataVersionFulu:
 		return NewFuluBlock(block), nil
+	case spec.DataVersionGloas:
+		return NewGloasBlock(block), nil
 	default:
 		return AgnosticBlock{}, fmt.Errorf("could not figure out the Beacon Block Fork Version: %s", block.Version)
 	}
@@ -436,5 +467,172 @@ func NewFuluBlock(block spec.VersionedSignedBeaconBlock) AgnosticBlock {
 		CompressionTime:       compressionMetrics.CompressionTime,
 		DecompressionTime:     compressionMetrics.DecompressionTime,
 		ExecutionRequests:     block.Fulu.Message.Body.ExecutionRequests,
+	}
+}
+
+// NewGloasBlock wraps a Gloas (ePBS) block. The block no longer carries the
+// execution payload: only the builder bid. The payload is attached later with
+// ApplyExecutionPayloadEnvelope once its envelope is fetched; until then the
+// payload fields hold what the bid commits to.
+//
+// ExecutionRequests holds parent_execution_requests: the requests of the
+// parent's payload, which the consensus layer applies while processing THIS
+// block (apply_parent_execution_payload), so they are attributed to this slot.
+func NewGloasBlock(block spec.VersionedSignedBeaconBlock) AgnosticBlock {
+	msg := block.Gloas.Message
+	compressionMetrics, err := utils.CompressConsensusSignedBlock(block.Gloas)
+	if err != nil {
+		logrus.Errorf("unable to compress gloas block %d - %s", msg.Slot, err.Error())
+	}
+	root, err := block.Root()
+	if err != nil {
+		log.Fatalf("could not read root from block %d", msg.Slot)
+	}
+
+	var bid *gloas.ExecutionPayloadBid
+	if msg.Body.SignedExecutionPayloadBid != nil {
+		bid = msg.Body.SignedExecutionPayloadBid.Message
+	}
+	payload := AgnosticExecutionPayload{
+		Transactions: make([]bellatrix.Transaction, 0),
+	}
+	if bid != nil {
+		payload.FeeRecipient = bid.FeeRecipient
+		payload.GasLimit = bid.GasLimit
+		payload.BlockHash = bid.BlockHash
+	}
+
+	return AgnosticBlock{
+		HardForkVersion:          spec.DataVersionGloas,
+		Slot:                     msg.Slot,
+		Root:                     root,
+		ParentRoot:               msg.ParentRoot,
+		ProposerIndex:            msg.ProposerIndex,
+		Graffiti:                 msg.Body.Graffiti,
+		Proposed:                 true,
+		Attestations:             nil,
+		ElectraAttestations:      gloasAttestationsToElectra(msg.Body.Attestations),
+		Deposits:                 msg.Body.Deposits,
+		ProposerSlashings:        msg.Body.ProposerSlashings,
+		AttesterSlashings:        nil,
+		ElectraAttesterSlashings: gloasAttesterSlashingsToElectra(msg.Body.AttesterSlashings),
+		VoluntaryExits:           msg.Body.VoluntaryExits,
+		SyncAggregate:            msg.Body.SyncAggregate,
+		ExecutionPayload:         payload,
+		BLSToExecutionChanges:    msg.Body.BLSToExecutionChanges,
+		SSZsize:                  compressionMetrics.SSZsize,
+		SnappySize:               compressionMetrics.SnappySize,
+		CompressionTime:          compressionMetrics.CompressionTime,
+		DecompressionTime:        compressionMetrics.DecompressionTime,
+		ExecutionRequests:        gloasExecutionRequestsToElectra(msg.Body.ParentExecutionRequests),
+		PayloadBid:               bid,
+		PayloadRevealed:          false,
+	}
+}
+
+// ApplyExecutionPayloadEnvelope fills the execution payload of a Gloas block
+// from its revealed envelope.
+func (b *AgnosticBlock) ApplyExecutionPayloadEnvelope(envelope *gloas.ExecutionPayloadEnvelope) error {
+	if envelope == nil || envelope.Payload == nil {
+		return fmt.Errorf("empty execution payload envelope for slot %d", b.Slot)
+	}
+	if envelope.BeaconBlockRoot != b.Root {
+		return fmt.Errorf("envelope for slot %d commits to block %s, not %s", b.Slot, envelope.BeaconBlockRoot, b.Root)
+	}
+	p := envelope.Payload
+	if b.PayloadBid != nil && p.BlockHash != b.PayloadBid.BlockHash {
+		return fmt.Errorf("envelope payload hash %s for slot %d does not match the bid hash %s", p.BlockHash, b.Slot, b.PayloadBid.BlockHash)
+	}
+	baseFee := uint64(0)
+	if p.BaseFeePerGas != nil {
+		baseFee = p.BaseFeePerGas.Uint64()
+	}
+	b.ExecutionPayload = AgnosticExecutionPayload{
+		FeeRecipient:  p.FeeRecipient,
+		GasLimit:      p.GasLimit,
+		GasUsed:       p.GasUsed,
+		Timestamp:     p.Timestamp,
+		BaseFeePerGas: baseFee,
+		BlockHash:     p.BlockHash,
+		Transactions:  p.Transactions,
+		BlockNumber:   p.BlockNumber,
+		Withdrawals:   p.Withdrawals,
+		PayloadSize:   b.ExecutionPayload.PayloadSize,
+	}
+	b.PayloadRevealed = true
+	b.PayloadFetchFailed = false
+	return nil
+}
+
+// DropExecutionPayload clears a Gloas block's payload back to what the bid
+// commits to: the chain did not apply it, so its transactions and withdrawals
+// never happened.
+func (b *AgnosticBlock) DropExecutionPayload() {
+	payload := AgnosticExecutionPayload{
+		Transactions: make([]bellatrix.Transaction, 0),
+		Timestamp:    b.ExecutionPayload.Timestamp,
+	}
+	if b.PayloadBid != nil {
+		payload.FeeRecipient = b.PayloadBid.FeeRecipient
+		payload.GasLimit = b.PayloadBid.GasLimit
+		payload.BlockHash = b.PayloadBid.BlockHash
+	}
+	b.ExecutionPayload = payload
+	b.PayloadRevealed = false
+	b.PayloadFetchFailed = false
+}
+
+func gloasAttestationsToElectra(in []*gloas.Attestation) []*electra.Attestation {
+	out := make([]*electra.Attestation, 0, len(in))
+	for _, a := range in {
+		if a == nil {
+			continue
+		}
+		out = append(out, &electra.Attestation{
+			AggregationBits: a.AggregationBits,
+			Data:            a.Data,
+			Signature:       a.Signature,
+			CommitteeBits:   a.CommitteeBits,
+		})
+	}
+	return out
+}
+
+func gloasIndexedAttestationToElectra(in *gloas.IndexedAttestation) *electra.IndexedAttestation {
+	if in == nil {
+		return nil
+	}
+	return &electra.IndexedAttestation{
+		AttestingIndices: in.AttestingIndices,
+		Data:             in.Data,
+		Signature:        in.Signature,
+	}
+}
+
+func gloasAttesterSlashingsToElectra(in []*gloas.AttesterSlashing) []*electra.AttesterSlashing {
+	out := make([]*electra.AttesterSlashing, 0, len(in))
+	for _, s := range in {
+		if s == nil {
+			continue
+		}
+		out = append(out, &electra.AttesterSlashing{
+			Attestation1: gloasIndexedAttestationToElectra(s.Attestation1),
+			Attestation2: gloasIndexedAttestationToElectra(s.Attestation2),
+		})
+	}
+	return out
+}
+
+// gloasExecutionRequestsToElectra keeps the three validator request lists.
+// Builder deposit and exit requests (EIP-8282) act on the builder registry,
+// not on validators, so the validator metrics have no use for them.
+func gloasExecutionRequestsToElectra(in *gloas.ExecutionRequests) *electra.ExecutionRequests {
+	if in == nil {
+		return &electra.ExecutionRequests{}
+	}
+	return &electra.ExecutionRequests{
+		Deposits:       in.Deposits,
+		Withdrawals:    in.Withdrawals,
+		Consolidations: in.Consolidations,
 	}
 }

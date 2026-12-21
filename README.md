@@ -10,7 +10,7 @@ This tool has been used to power the [migalabs.io](https://migalabs.io/) public 
 
 To use the tool, the following requirements need to be installed in the machine:
 
-- [go](https://go.dev/doc/install) preferably on its 1.21 version or above. Go also needs to be executable from the terminal.
+- [go](https://go.dev/doc/install) 1.25 or above (as required by `go.mod`). Go also needs to be executable from the terminal.
 - Clickhouse DB
 - Access to an Ethereum consensus archival node (we have only tested using lighthouse in archival mode, other clients/configs might not work). IMPORTANT: Goteth requires the `/eth/v2/debug/beacon/states` endpoint enabled. To be able to fetch blob sidecars, the `--supernode` flag must be enabled in Lighthouse after Fulu hardfork.
 - Access to an Ethereum execution node (optional)
@@ -46,13 +46,25 @@ make install
 - epoch: download epoch metrics, proposer duties, validator last status,
 - rewards: persists validator rewards metrics to database (activates epoch metrics)
 - api_rewards: block rewards (consensus layer) are hard to calculate, but they can be downloaded from the Beacon API. However, keep in mind this takes a few seconds per block when not at the head (not recommended for backfilling). Without this, reward cannot be compared to max_reward when a validator is a proposer (32/1000k validators in an epoch). It depends on the Lighthouse API and we have registered some cases where the block reward was not returned.
-- transactions: requests transaction receipts from the execution layer, eth1 deposits and blob sidecars from consensus layer (activates block metrics)
+- transactions: requests transaction receipts from the execution layer (`t_transactions`) and decodes the eth1 deposit logs from them (`t_eth1_deposits`). Requires `--el-endpoint` (activates block metrics)
+- blob_sidecars: downloads the blob sidecars of every block from the consensus layer and stores their metadata in `t_blob_sidecars` (Deneb onwards, needs a supernode after the Fulu hardfork). `f_tx_hash` is only filled when `transactions` is also enabled (activates block metrics)
+
+In `finalized` download mode, once following the chain head, goteth also records the p2p arrival of blob data in `t_data_column_sidecars_events`, one row per data column from the `data_column_sidecar` event stream. This does not depend on `--metrics`.
 
 Go to [docs/tables.md](https://github.com/migalabs/goteth/blob/master/docs/tables.md) for more information on the tables indexed by Goteth.
 
+### Gloas (ePBS)
+
+From the Gloas fork (Glamsterdam, EIP-7732) the execution payload is revealed separately from the beacon block, and goteth adds two tables:
+
+- `t_execution_payload_bids`: the bid each block committed to (`block` rows, with the `block` metric) and, in head mode, every bid gossiped on the `execution_payload_bid` event stream (`gossip` rows).
+- `t_builder_withdrawals`: withdrawals paid out of the builder registry, mostly builders paying proposers the value of their bids. They are no longer written to `t_withdrawals`, which keeps only validator withdrawals (migration 41 moves the existing builder rows).
+
+`t_block_metrics` also gains `f_payload_revealed` and the bid columns. See [docs/tables.md](https://github.com/migalabs/goteth/blob/master/docs/tables.md) for how payloads that the chain did not apply are handled.
+
 ### Table Sizes
 
-Data from mainnet, may 2025.
+Data from mainnet, May 2025.
 
 - `t_validator_rewards_summary`: 1 month of data: `68GB`
 - `t_validator_rewards_aggregations`: The size of `t_validator_rewards_summary` divided by `GOTETH_REWARDS_AGGREGATION_EPOCHS`. For example, if you set `GOTETH_REWARDS_AGGREGATION_EPOCHS=10`, the size of this table will be `6.8GB`.
@@ -74,7 +86,11 @@ It can be very useful when monitoring rewards over a long period of time, withou
 
 ## Running the tool
 
-To execute the tool, you can simply modify the `.env` file with your own configuration.
+To execute the tool, first copy `.env-example` to `.env` and then edit it with your own configuration:
+
+```
+cp .env-example .env
+```
 
 _Running the tool (configurable in the `.env` file)_:
 
@@ -86,9 +102,10 @@ _Available Commands_:
 
 ```
 COMMANDS:
-   blocks   analyze the Beacon Block of a given slot range
-   val-window Removes old rows from the validator rewards table according to given parameters
-   help, h  Shows a list of commands or help for one command
+   blocks               analyze the Beacon Block of a given slot range
+   val-window           Removes old rows from the validator rewards table according to given parameters
+   pool-summary-refill  Recomputes t_pool_summary for an epoch range from the current rewards and pool tags
+   help, h              Shows a list of commands or help for one command
 ```
 
 _Available Options (configurable in the `.env` file)_
@@ -98,17 +115,17 @@ _Available Options (configurable in the `.env` file)_
 Blocks
 OPTIONS:
    --bn-endpoint value     beacon node endpoint (to request the Beacon Blocks)
-   --el-endpoint value 	   execution node endpoint (to request the Transaction Receipts, optional)
-   --init-slot value       init slot from where to start (default: 0)
-   --final-slot value      init slot from where to finish (default: 0)
+   --el-endpoint value     execution node endpoint (to request the Transaction Receipts, optional)
+   --init-slot value       slot from where to start the backfill, historical mode (default: 0)
+   --final-slot value      slot where to finish the backfill, historical mode (default: 0)
    --rewards-aggregation-epochs value  Number of epochs to aggregate rewards (default: 1 (no aggregation))
    --log-level value       log level: debug, warn, info, error
    --db-url value          example: clickhouse://beaconchain:beaconchain@localhost:9000/beacon_states?x-multi-statement=true
    --workers-num value     example: 3 (default: 4)
    --db-workers-num value  example: 3 (default: 4)
    --download-mode value   example: historical,finalized. Default: finalized
-   --metrics value         example: epoch,block,rewards,transactions,api_rewards,blob_sidecars. Empty for all (default: epoch,block)
-   --prometheus-port value Port on which to expose prometheus metrics (default: 9081)
+   --metrics value         example: epoch,block,rewards,transactions,api_rewards,blob_sidecars (default: epoch,block)
+   --prometheus-port value Port on which to expose prometheus metrics (default: 9080)
    --max-request-retries value         Number of retries to make when a request fails. For head mode it shouldn't be higher than 3-4, for historical its recommended to be higher (default: 3)
    --beacon-contract-address value     Beacon contract address. Can be 'mainnet', 'holesky', 'sepolia' or directly the contract address in format '0x...' (default: mainnet)
    --help, -h              show help (default: false)
@@ -116,8 +133,8 @@ OPTIONS:
 
 ### Validator Rewards Window
 
-The validator rewards table can get large in the database (see [Table Sizes](#table-sizes)), storing rewards for epochs which might not be relevant anymore to the user. We have developed a subcommand of the tool which maintains the last n epochs of rewards data in the database, prunning from the defined threshold backwards. So, one can configure the tool to maintain the last 100 epochs of data in the database, while prunning the rest.
-The window only affects the `t_validator_rewards_summary` table.
+The validator rewards table can get large in the database (see [Table Sizes](#table-sizes)), storing rewards for epochs which might not be relevant anymore to the user. We have developed a subcommand of the tool which maintains the last n epochs of rewards data in the database, pruning from the defined threshold backwards. So, one can configure the tool to maintain the last 100 epochs of data in the database, while pruning the rest.
+The window only affects the `t_validator_rewards_summary` table. It follows the finalized checkpoints of the beacon node, so it needs `--bn-endpoint`.
 
 Simply configure `GOTETH_VAL_WINDOW_NUM_EPOCHS` variable and run
 
@@ -125,13 +142,46 @@ Simply configure `GOTETH_VAL_WINDOW_NUM_EPOCHS` variable and run
 docker compose up val-window
 ```
 
+The compose service only sets `--num-epochs`; add any other option to its `command` if you need it.
+
+```
+Val-window
+OPTIONS:
+   --num-epochs value             number of epochs to keep in the database, from the database head backwards (default: 100)
+   --delete-cadence-epochs value  run the retention DELETE only once every N epochs, to reduce ClickHouse mutation pressure on networks with many validators. 1 deletes on every finalized checkpoint (default: 32)
+   --pool-reroll-epochs value     recompute t_pool_summary for the last N epochs whenever the validator to pool mapping in t_eth2_pubkeys changes, so late-tagged validators and pool renames reach recent history. 0 disables it (default: 0)
+   --bn-endpoint value            beacon node endpoint (to follow the finalized checkpoints)
+   --max-request-retries value    number of retries to make when a request fails (default: 3)
+   --db-url value                 example: clickhouse://beaconchain:beaconchain@localhost:9000/beacon_states?x-multi-statement=true
+   --log-level value              log level: debug, warn, info, error
+```
+
+### Pool summary refill
+
+`pool-summary-refill` recomputes `t_pool_summary` for an epoch range from the rewards and pool tags currently in the database. It deletes the range first, so pool renames do not leave rows under the old name. Use it after re-tagging pools or backfilling rewards.
+
+```
+docker compose run --rm goteth pool-summary-refill --db-url=<db-url> --from-epoch=<first epoch> --to-epoch=<last epoch>
+```
+
+```
+Pool-summary-refill
+OPTIONS:
+   --from-epoch value  first epoch of the range to recompute, inclusive (required)
+   --to-epoch value    last epoch of the range to recompute, inclusive (required)
+   --db-url value      example: clickhouse://beaconchain:beaconchain@localhost:9000/beacon_states?x-multi-statement=true
+   --log-level value   log level: debug, warn, info, error
+```
+
 ## Database migrations
+
+The migrations live in `pkg/db/migrations` and goteth applies them on startup (the path is relative to the working directory, the Docker image already ships them there).
 
 In case you encounter any issue with the database, you can force the database version using the golang-migrate command line. Please refer [here](https://github.com/golang-migrate/migrate) for more information.
 More specifically, one could clean the migrations by forcing the version with <br>
-`migrate -path / -database "clickhouse://host:port?username=user&password=password&database=clicks&x-multi-statement=true" force <current_version>` <br>
+`migrate -path pkg/db/migrations -database "clickhouse://host:port?username=user&password=password&database=clicks&x-multi-statement=true" force <current_version>` <br>
 If specific upgrades or downgrades need to be done manually, one could do this with <br>
-`migrate -path database/migration/ -database "clickhouse://host:port?username=user&password=password&database=clicks&x-multi-statement=true" -verbose up`
+`migrate -path pkg/db/migrations -database "clickhouse://host:port?username=user&password=password&database=clicks&x-multi-statement=true" -verbose up`
 
 # Migrating from `v2` to `v3` (Postgres to Clickhouse)
 
@@ -140,7 +190,7 @@ If you wish to migrate your existing database, please follow [this](https://miga
 
 # Citation
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.XXXXXXX.svg)](https://doi.org/10.5281/zenodo.XXXXXXX)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23567492.svg)](https://doi.org/10.5281/zenodo.23567492)
 
 If you use GotEth in your work, please cite it using the metadata in [CITATION.cff](CITATION.cff), or the "Cite this repository" button on GitHub.
 

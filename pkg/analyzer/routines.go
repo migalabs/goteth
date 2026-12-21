@@ -49,6 +49,8 @@ downloadRoutine:
 func (s *ChainAnalyzer) runHead() {
 	defer s.wgMainRoutine.Done()
 	log.Info("launching head routine")
+	s.wgMainRoutine.Add(1) // runHead still holds its own count, so this cannot race Wait
+	go s.recordExecutionPayloadBids()
 	nextSlotDownload := s.fillToHead()
 
 	// Wait for blocks that may still be in-flight. During historical
@@ -149,7 +151,7 @@ func (s *ChainAnalyzer) runDataColumnSidecarsPersister() {
 	ticker := time.NewTicker(utils.RoutineFlushTimeout)
 	defer ticker.Stop()
 
-	batchDataColumnSidecarEvents(
+	batchEvents(
 		s.eventsObj.DataColumnSidecarChan,
 		ticker.C,
 		s.ctx.Done(),
@@ -165,21 +167,21 @@ func (s *ChainAnalyzer) runDataColumnSidecarsPersister() {
 	log.Info("data column sidecars persister routine finished")
 }
 
-// batchDataColumnSidecarEvents accumulates events from the channel and flushes
+// batchEvents accumulates events from the channel and flushes
 // them in batches: immediately when maxBatch is reached, and on every tick when
 // the buffer is non-empty. It returns when done fires or when stopped() reports
 // true on a tick; in both cases it first drains whatever sits in the channel and
 // does a best-effort final flush (on the done path the write can fail if the DB
 // context is already cancelled, which the flush callback logs).
-func batchDataColumnSidecarEvents(
-	events <-chan spec.DataColumnSidecarEventWrapper,
+func batchEvents[T any](
+	events <-chan T,
 	tick <-chan time.Time,
 	done <-chan struct{},
 	stopped func() bool,
 	maxBatch int,
-	flush func([]spec.DataColumnSidecarEventWrapper),
+	flush func([]T),
 ) {
-	buffer := make([]spec.DataColumnSidecarEventWrapper, 0, maxBatch)
+	buffer := make([]T, 0, maxBatch)
 
 	// Reusing the backing array is safe: the persist path copies every value
 	// into its insert columns before returning.
@@ -265,10 +267,12 @@ func (s *ChainAnalyzer) fillToHead() phase0.Slot {
 		log.Infof("database detected, continue from slot %d, epoch %d", nextSlotDownload, nextSlotDownload/spec.SlotsPerEpoch)
 		nextSlotDownload = nextSlotDownload - (epochsToFinalizedTentative * spec.SlotsPerEpoch) // 2 epochs before
 	}
-	nextSlotDownload = nextSlotDownload / spec.SlotsPerEpoch * spec.SlotsPerEpoch
-	s.initSlot = nextSlotDownload / spec.SlotsPerEpoch * spec.SlotsPerEpoch
-	s.startEpochAggregation = phase0.Epoch(spec.EpochAtSlot(s.initSlot) + 2)
-	s.endEpochAggregation = s.startEpochAggregation + phase0.Epoch(s.rewardsAggregationEpochs-1)
+	// Continue the rewards aggregation window sequence of the previous run (see planAggregationResume).
+	resume := s.planRewardsAggregationResume(nextSlotDownload, headSlot)
+	nextSlotDownload = resume.NextSlot
+	s.initSlot = nextSlotDownload
+	s.startEpochAggregation = resume.Start
+	s.endEpochAggregation = resume.End
 
 	log.Infof("filling to head...")
 
@@ -356,4 +360,41 @@ func (s *ChainAnalyzer) runHistorical(init phase0.Slot, end phase0.Slot) {
 	}
 	log.Infof("historical mode: all download tasks sent")
 
+}
+
+// bidMaxBatch flushes the gossiped bids early when a burst fills it, without
+// waiting for the ticker.
+const bidMaxBatch = 64
+
+// recordExecutionPayloadBids stores every execution payload bid the beacon
+// node accepts, from the moment the head routine starts until the analyzer
+// stops.
+//
+// Bids are not part of the chain: one that is missed is gone for good. So this
+// subscribes before fillToHead rather than after it, and drains on its own
+// goroutine, so that neither the catch-up after a restart nor a head loop busy
+// handing out slots holds it up. Bids are written in batches, like the data
+// column events, rather than one INSERT each.
+func (s *ChainAnalyzer) recordExecutionPayloadBids() {
+	defer s.wgMainRoutine.Done()
+	if !s.eventsObj.SubscribeToExecutionPayloadBidEvents() {
+		return
+	}
+
+	ticker := time.NewTicker(utils.RoutineFlushTimeout)
+	defer ticker.Stop()
+
+	batchEvents(
+		s.eventsObj.ExecutionPayloadBidChan,
+		ticker.C,
+		s.ctx.Done(),
+		func() bool { return s.stop.Load() },
+		bidMaxBatch,
+		func(batch []spec.ExecutionPayloadBidRecord) {
+			if err := s.dbClient.PersistExecutionPayloadBids(batch); err != nil {
+				log.Errorf("error persisting execution payload bids batch: %s", err)
+			}
+		},
+	)
+	log.Info("execution payload bids persister routine finished")
 }
